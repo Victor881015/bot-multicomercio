@@ -1,0 +1,28 @@
+[
+  {
+    "id": "f5477e10-8f07-4727-be15-0490f08e77d4",
+    "chatId": 7701982048,
+    "nombre": "Victor Henao",
+    "telefono": "3116970455",
+    "servicio": "Corte de cabello",
+    "precio": 25000,
+    "fecha": "25/02/2026",
+    "hora": "11:00 AM",
+    "estado": "confirmada",
+    "fechaRegistro": "2026-02-20T14:28:57.358Z",
+    "recordatorioEnviado": false
+  },
+  {
+    "id": "ac0f14f5-71b4-443e-bf26-f0cbca144f80",
+    "chatId": 7701982048,
+    "nombre": "/start",
+    "telefono": "/start",
+    "servicio": "Masaje relajante",
+    "precio": 60000,
+    "fecha": "25/02/2026",
+    "hora": "11:00 AM",
+    "estado": "confirmada",
+    "fechaRegistro": "2026-02-20T15:02:47.737Z",
+    "recordatorioEnviado": false
+  }
+]

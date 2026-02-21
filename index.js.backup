@@ -1,0 +1,2512 @@
+// 🌸 Bot Amate Spa — Multi-Sede Pro v3.2
+// ═══════════════════════════════════════════════════════════
+// CAMBIOS v3.2:
+//  ✅ Eliminado doble mensaje al admin tras confirmar cita
+//  ✅ Eliminado módulo de IA pesado (TensorFlow + natural)
+//  ✅ Se mantiene reporte detallado por profesional + Estadísticas
+// ═══════════════════════════════════════════════════════════
+const TelegramBot    = require('node-telegram-bot-api');
+const cron           = require('node-cron');
+const { google }     = require('googleapis');
+const { v4: uuidv4 } = require('uuid');
+const config         = require('./config');
+const SEDES          = require('./sedes');
+const { iniciarFlujoDomicilios, procesarTextoProductos,
+        mostrarCatalogo, pedirFormaPago, mostrarResumenFinal }
+      = require('./flows/domicilios/pedidoFlow');
+const { escribirPedidoSheet, actualizarEstadoPedido, leerPedidosPendientes } = require('./sheets/domiciliosSheets');
+const DOMICILIOS_CONFIG       = require('./db/config_domicilios');
+const axios          = require('axios');
+const fs             = require('fs');
+const path           = require('path');
+const { exec }       = require('child_process');
+const util           = require('util');
+const execPromise    = util.promisify(exec);
+
+// ── Bot ───────────────────────────────────────────────────
+const bot = new TelegramBot(config.TOKEN, { polling: true });
+console.log('🌸 Bot Amate Spa Multi-Sede v3.2 iniciado...');
+
+// ── Google Auth ───────────────────────────────────────────
+const auth = new google.auth.GoogleAuth({
+  keyFile: 'credentials.json',
+  scopes:  ['https://www.googleapis.com/auth/spreadsheets'],
+});
+const sheets = google.sheets({ version: 'v4', auth });
+
+// ═══════════════════════════════════════════════════════════
+// SHEETS
+// Citas:    A=id B=chatId C=nombre D=telefono E=servicio
+//           F=fecha G=hora H=estado I=rec1h J=profesionalId
+//           K=rec24h L=recPost
+//
+// Perfiles: A=nombre B=telefono C=cumpleaños D=puntos
+//           E=visitas F=ultimoServicio G=id(1,2,3...)
+//
+// Espera:   A=id B=chatId C=nombre D=servicio
+//           E=profesionalId F=fecha G=hora H=estado I=fechaNotificacion
+//
+// Reseñas:  A=fecha B=chatId C=nombre D=servicio
+//           E=profesional F=estrellas G=comentario
+// ═══════════════════════════════════════════════════════════
+
+const SHEET_CITAS    = (sede) => sede.sheetName;
+const SHEET_PERFILES = (sede) => `${sede.sheetName}_Perfiles`;
+const SHEET_ESPERA   = (sede) => `${sede.sheetName}_Espera`;
+const SHEET_RESEÑAS  = (sede) => `${sede.sheetName}_Reseñas`;
+
+// ── Leer / escribir citas ─────────────────────────────────
+const leerCitas = async (spreadsheetId, sheetName) => {
+  try {
+    const res = await sheets.spreadsheets.values.get({
+      spreadsheetId, range: `${sheetName}!A2:L`,
+    });
+    return res.data.values || [];
+  } catch (e) { console.error('❌ leerCitas:', e.message); return []; }
+};
+
+const agregarCita = async (spreadsheetId, sheetName, cita) => {
+  if (!spreadsheetId || spreadsheetId === 'TU_ID_REAL_AQUI')
+    throw new Error('Sheet no configurado');
+  await sheets.spreadsheets.values.append({
+    spreadsheetId, range: `${sheetName}!A:L`,
+    valueInputOption: 'RAW',
+    resource: { values: [[
+      cita.id, cita.chatId, cita.nombre, cita.telefono,
+      cita.servicio, cita.fecha, cita.hora, 'confirmada',
+      'No', cita.profesionalId, 'No', 'No'
+    ]]}
+  });
+};
+
+const actualizarCita = async (spreadsheetId, sheetName, fila, columna, valor) => {
+  await sheets.spreadsheets.values.update({
+    spreadsheetId, range: `${sheetName}!${columna}${fila}`,
+    valueInputOption: 'RAW', resource: { values: [[valor]] }
+  });
+};
+
+// ═══════════════════════════════════════════════════════════
+// PERFILES
+// Orden correcto: A=nombre B=telefono C=cumpleaños D=puntos
+//                 E=visitas F=ultimoServicio G=chatId
+// ═══════════════════════════════════════════════════════════
+
+const leerPerfilPorNombre = async (spreadsheetId, sheetName, nombre) => {
+  try {
+    const res = await sheets.spreadsheets.values.get({
+      spreadsheetId, range: `${sheetName}!A2:G`,
+    });
+    const filas = res.data.values || [];
+    const nombreLimpio = (nombre || '').trim().toLowerCase();
+    const idx = filas.findIndex(f =>
+      (f[0] || '').trim().toLowerCase() === nombreLimpio
+    );
+    return idx >= 0 ? { fila: idx + 2, data: filas[idx] } : null;
+  } catch (e) { return null; }
+};
+
+// ✅ v3.2: Perfiles identificados por NOMBRE únicamente
+// G ya no es chatId — es un ID numérico secuencial (1, 2, 3...)
+// Esta función se conserva solo para compatibilidad interna
+const leerPerfilPorChatId = async (spreadsheetId, sheetName, chatId) => {
+  // Deprecada: el perfil se busca por nombre, no por chatId
+  return null;
+};
+
+// ✅ v3.2: guardarPerfil identifica clientes SOLO por nombre
+// G = ID numérico secuencial (1, 2, 3...) — ya NO es chatId
+// Dos clientes con el mismo nombre se consideran la misma persona
+const guardarPerfil = async (spreadsheetId, sheetName, perfil) => {
+  try {
+    const nombreBuscar = (perfil.nombre || '').trim();
+    if (!nombreBuscar) return;
+
+    // Buscar SOLO por nombre — chatId no se usa para identificar perfiles
+    const existing = await leerPerfilPorNombre(spreadsheetId, sheetName, nombreBuscar);
+
+    if (existing) {
+      // Actualizar fila existente — d[6] es el ID numérico, se conserva
+      const d = existing.data;
+      const nombreFinal    = nombreBuscar              || d[0] || '';
+      const telefonoFinal  = perfil.telefono           || d[1] || '';
+      const cumpleFinal    = perfil.cumpleanos         || d[2] || '';
+      const puntosAct      = parseInt(d[3] || 0);
+      const puntosFinales  = perfil.puntos !== undefined ? (puntosAct + perfil.puntos) : puntosAct;
+      const visitasAct     = parseInt(d[4] || 0);
+      const visitasFinales = perfil.incrementarVisita ? visitasAct + 1 : visitasAct;
+      const ultimoSrvFinal = perfil.ultimoServicio     || d[5] || '';
+      const idNumerico     = d[6] || '';  // Conservar el ID numérico existente
+
+      await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `${sheetName}!A${existing.fila}:G${existing.fila}`,
+        valueInputOption: 'RAW',
+        resource: { values: [[
+          nombreFinal, telefonoFinal, cumpleFinal,
+          puntosFinales, visitasFinales, ultimoSrvFinal, idNumerico
+        ]]}
+      });
+      console.log(`✅ Perfil actualizado: ${nombreFinal} (ID: ${idNumerico}, fila ${existing.fila}) en ${sheetName}`);
+    } else {
+      // Crear nuevo perfil — calcular siguiente ID numérico
+      const resAll = await sheets.spreadsheets.values.get({
+        spreadsheetId, range: `${sheetName}!G2:G`,
+      }).catch(() => ({ data: { values: [] } }));
+      const idsExistentes = (resAll.data.values || []).flat();
+      const maxId = idsExistentes.reduce((max, v) => {
+        const n = parseInt(v || 0);
+        return n > max ? n : max;
+      }, 0);
+      const nuevoId = maxId + 1;
+
+      await sheets.spreadsheets.values.append({
+        spreadsheetId, range: `${sheetName}!A:G`,
+        valueInputOption: 'RAW',
+        resource: { values: [[
+          nombreBuscar,
+          perfil.telefono       || '',
+          perfil.cumpleanos     || '',
+          perfil.puntos         || 0,
+          1,
+          perfil.ultimoServicio || '',
+          nuevoId               // ID secuencial: 1, 2, 3...
+        ]]}
+      });
+      console.log(`✅ Perfil creado: ${nombreBuscar} (ID: ${nuevoId}) en ${sheetName}`);
+    }
+  } catch (e) { console.error('❌ guardarPerfil:', e.message); }
+};
+
+const sumarPuntos = async (spreadsheetId, sheetName, nombre, chatId, puntosNuevos) => {
+  // v3.2: solo busca por nombre, chatId ya no identifica perfiles
+  const perfil = await leerPerfilPorNombre(spreadsheetId, sheetName, nombre);
+  if (!perfil) return puntosNuevos;
+  return parseInt(perfil.data[3] || 0);
+};
+
+// ── Lista de espera ───────────────────────────────────────
+const leerEspera = async (spreadsheetId, sheetName) => {
+  try {
+    const res = await sheets.spreadsheets.values.get({
+      spreadsheetId, range: `${sheetName}!A2:I`,
+    });
+    return res.data.values || [];
+  } catch (e) { return []; }
+};
+
+const agregarEspera = async (spreadsheetId, sheetName, entrada) => {
+  await sheets.spreadsheets.values.append({
+    spreadsheetId, range: `${sheetName}!A:I`,
+    valueInputOption: 'RAW',
+    resource: { values: [[
+      uuidv4(), String(entrada.chatId), entrada.nombre, entrada.servicio,
+      entrada.profesionalId, entrada.fecha, entrada.hora, 'espera', ''
+    ]]}
+  });
+};
+
+const actualizarEspera = async (spreadsheetId, sheetName, fila, estado, fechaNotif = null) => {
+  if (fechaNotif !== null) {
+    await sheets.spreadsheets.values.update({
+      spreadsheetId, range: `${sheetName}!H${fila}:I${fila}`,
+      valueInputOption: 'RAW', resource: { values: [[estado, fechaNotif]] }
+    });
+  } else {
+    await sheets.spreadsheets.values.update({
+      spreadsheetId, range: `${sheetName}!H${fila}`,
+      valueInputOption: 'RAW', resource: { values: [[estado]] }
+    });
+  }
+};
+
+// ── Reseñas ───────────────────────────────────────────────
+const guardarReseña = async (spreadsheetId, sheetName, reseña) => {
+  try {
+    await sheets.spreadsheets.values.append({
+      spreadsheetId, range: `${sheetName}!A:G`,
+      valueInputOption: 'RAW',
+      resource: { values: [[
+        new Date().toLocaleDateString('es-CO'),
+        String(reseña.chatId),
+        reseña.nombre      || '',
+        reseña.servicio    || '',
+        reseña.profesional || '',
+        reseña.estrellas   || 5,
+        reseña.comentario  || ''
+      ]]}
+    });
+  } catch (e) { console.error('❌ guardarReseña:', e.message); }
+};
+
+// ═══════════════════════════════════════════════════════════
+// CATÁLOGO DE SERVICIOS
+// ═══════════════════════════════════════════════════════════
+const SERVICIOS = [
+  { id: 1, emoji: '💅', nombre: 'Manicure',         precio: 20000, duracion: 30,  puntos: 10, foto: null },
+  { id: 2, emoji: '🦶', nombre: 'Pedicure',          precio: 25000, duracion: 45,  puntos: 12, foto: null },
+  { id: 3, emoji: '✂️', nombre: 'Corte de cabello',  precio: 25000, duracion: 45,  puntos: 12, foto: null },
+  { id: 4, emoji: '🎨', nombre: 'Tinte completo',    precio: 80000, duracion: 120, puntos: 40, foto: null },
+  { id: 5, emoji: '🌿', nombre: 'Depilación cejas',  precio: 15000, duracion: 20,  puntos: 7,  foto: null },
+  { id: 6, emoji: '💆', nombre: 'Facial hidratante', precio: 45000, duracion: 60,  puntos: 22, foto: null },
+  { id: 7, emoji: '🧖', nombre: 'Masaje relajante',  precio: 60000, duracion: 60,  puntos: 30, foto: null },
+  { id: 8, emoji: '💄', nombre: 'Maquillaje',        precio: 50000, duracion: 60,  puntos: 25, foto: null },
+];
+
+const COMBOS = [
+  { id: 'c1', emoji: '✨', nombre: 'Combo Mani + Pedi',     servicios: [1,2],   precio: 40000, duracion: 75,  puntos: 25, descripcion: 'Manicure + Pedicure con 10% off' },
+  { id: 'c2', emoji: '🌟', nombre: 'Combo Facial + Masaje', servicios: [6,7],   precio: 95000, duracion: 120, puntos: 55, descripcion: 'Facial hidratante + Masaje relajante' },
+  { id: 'c3', emoji: '👑', nombre: 'Combo Beauty Total',    servicios: [1,5,8], precio: 75000, duracion: 110, puntos: 45, descripcion: 'Manicure + Cejas + Maquillaje' },
+];
+
+const PUNTOS_POR_DESCUENTO = 100;
+const HORAS_SEMANA         = ['9:00 AM','10:00 AM','11:00 AM','12:00 PM','2:00 PM','3:00 PM','4:00 PM','5:00 PM','6:00 PM'];
+const HORAS_SABADO         = ['10:00 AM','11:00 AM','12:00 PM','2:00 PM','3:00 PM'];
+const MAX_CITAS_ACTIVAS    = 2;
+const MIN_ANTICIPACION_H   = 2;
+const HORA_CORTE_DIA       = 17;
+
+// ── Estado por usuario ────────────────────────────────────
+const estadoUsuario = {};
+
+// ═══════════════════════════════════════════════════════════
+// ANÁLISIS DE DATOS (sin librerías IA externas)
+// ═══════════════════════════════════════════════════════════
+const predecirHoraOptima = async (sede, servicioId, fecha) => {
+  try {
+    const citas = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+    const historial = citas.filter(c => c[4] && c[4].includes(servicioId.toString()));
+    if (historial.length < 5) return null;
+    const horasMap = {};
+    historial.forEach(c => { horasMap[c[6]] = (horasMap[c[6]] || 0) + 1; });
+    return Object.entries(horasMap).sort((a,b) => b[1] - a[1])[0]?.[0] || null;
+  } catch (e) { return null; }
+};
+
+// v3.2: usa nombre para buscar perfil (chatId ya no identifica perfiles)
+const recomendarServicios = async (sede, nombre) => {
+  try {
+    if (!nombre) return [];
+    const perfil = await leerPerfilPorNombre(sede.spreadsheetId, SHEET_PERFILES(sede), nombre);
+    if (!perfil) return [];
+    const ultimoServicio = perfil.data[5] || '';
+    if (!ultimoServicio) return [];
+    if (ultimoServicio.includes('Manicure')) return ['pedicure', 'masaje'];
+    if (ultimoServicio.includes('Pedicure')) return ['manicure', 'facial'];
+    if (ultimoServicio.includes('Corte'))    return ['tinte', 'cejas'];
+    if (ultimoServicio.includes('Masaje'))   return ['facial', 'manicure'];
+    return [];
+  } catch (e) { return []; }
+};
+
+// ═══════════════════════════════════════════════════════════
+// HELPERS
+// ═══════════════════════════════════════════════════════════
+const getSede = (chatId) => {
+  const sedeId = estadoUsuario[chatId]?.sedeId;
+  return sedeId ? SEDES.find(s => s.id === sedeId) || null : null;
+};
+
+const validarTelefono = (t) => /^[+\d\s\-()]{7,15}$/.test(t.trim());
+
+const notificarAdmin = (sede, texto) => {
+  if (sede?.adminChatId) {
+    bot.sendMessage(String(sede.adminChatId), texto, { parse_mode: 'Markdown' }).catch(() => {});
+  }
+};
+
+const esAdmin = (chatId) => SEDES.some(s => String(s.adminChatId) === String(chatId));
+
+const horasOcupadasProfesional = async (spreadsheetId, sheetName, fecha, profesionalId) => {
+  const citas    = await leerCitas(spreadsheetId, sheetName);
+  const ocupadas = new Set();
+  citas
+    .filter(c => c[5] === fecha && c[7] === 'confirmada' && String(c[9]) === String(profesionalId))
+    .forEach(c => {
+      const srv      = SERVICIOS.find(s => `${s.emoji} ${s.nombre}` === c[4]);
+      const duracion = srv ? srv.duracion : 30;
+      const todas    = [...HORAS_SEMANA, ...HORAS_SABADO];
+      const idx      = todas.indexOf(c[6]);
+      let minAcum    = 0;
+      for (let i = idx; i < todas.length && minAcum < duracion; i++) {
+        ocupadas.add(todas[i]); minAcum += 60;
+      }
+    });
+  return ocupadas;
+};
+
+const parsearFechaCita = (fechaStr, horaStr) => {
+  const [dia, mes, anio] = fechaStr.split('/');
+  const horaLimpia = horaStr.replace(' AM','').replace(' PM','');
+  const [hora, min] = horaLimpia.split(':');
+  let horaNum = parseInt(hora);
+  if (horaStr.includes('PM') && horaNum !== 12) horaNum += 12;
+  if (horaStr.includes('AM') && horaNum === 12) horaNum = 0;
+  return new Date(anio, mes - 1, dia, horaNum, parseInt(min) || 0);
+};
+
+const calcularPuntosServicio = (nombreServicio) => {
+  const srv = SERVICIOS.find(s => `${s.emoji} ${s.nombre}` === nombreServicio);
+  return srv ? srv.puntos : 5;
+};
+
+const fechaHoyStr = () => {
+  const h = new Date();
+  return `${String(h.getDate()).padStart(2,'0')}/${String(h.getMonth()+1).padStart(2,'0')}/${h.getFullYear()}`;
+};
+
+const getPrecioServicio = (nombreServicio) => {
+  const srv   = SERVICIOS.find(s => `${s.emoji} ${s.nombre}` === nombreServicio);
+  const combo = COMBOS.find(co => `${co.emoji} ${co.nombre}` === nombreServicio);
+  return srv ? srv.precio : combo ? combo.precio : 0;
+};
+
+// ═══════════════════════════════════════════════════════════
+// UI
+// ═══════════════════════════════════════════════════════════
+const botonesSeleccionSede = () => {
+  const filas = [];
+  for (let i = 0; i < SEDES.length; i += 2) {
+    const fila = [{ text: `${SEDES[i].emoji} ${SEDES[i].nombre}`, callback_data: `sede_${SEDES[i].id}` }];
+    if (SEDES[i + 1]) fila.push({ text: `${SEDES[i+1].emoji} ${SEDES[i+1].nombre}`, callback_data: `sede_${SEDES[i+1].id}` });
+    filas.push(fila);
+  }
+  return filas;
+};
+
+const construirBotonesServicios = () => [
+  ...SERVICIOS.map(s => [{
+    text: `${s.emoji}  ${s.nombre}  ·  💰 $${(s.precio/1000).toFixed(0)}k  ·  ⭐${s.puntos}pts`,
+    callback_data: `srv_${s.id}`
+  }]),
+  [{ text: '🎁 Ver Combos con descuento', callback_data: 'ver_combos' }]
+];
+
+const mensajeServicios = (sede) =>
+  `🌸 *${sede.nombre}*\n───────────────────\n✨ *¿Qué servicio deseas hoy?*\n\n_⭐ = puntos que ganarás_ 💕`;
+
+const construirBotonesProfesionales = (servicio, profesionales) => {
+  const rows = profesionales.map(p => [{
+    text: `${p.emoji}  ${p.nombre}${p.especialidades && p.especialidades.includes(servicio.id) ? ' ⭐' : ''}  ·  ${p.rol}  ·  ${p.horario}`,
+    callback_data: `prof_${p.id}`
+  }]);
+  rows.push([{ text: '◀️ Volver', callback_data: 'volver_servicios' }]);
+  return rows;
+};
+
+const generarCalendario = (mes, anio) => {
+  const hoy        = new Date();
+  const diasMes    = new Date(anio, mes + 1, 0).getDate();
+  const primerDia  = new Date(anio, mes, 1).getDay();
+  const nombresMes = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
+  const botones    = [];
+  botones.push([{ text: `✨ ${nombresMes[mes]} ${anio}`, callback_data: 'noop' }]);
+  botones.push(['Lu','Ma','Mi','Ju','Vi','Sa','Do'].map(d => ({ text: d, callback_data: 'noop' })));
+  let semana = Array(primerDia === 0 ? 6 : primerDia - 1).fill({ text: ' ', callback_data: 'noop' });
+  const horaCorteAlcanzada = hoy.getHours() >= HORA_CORTE_DIA;
+
+  for (let dia = 1; dia <= diasMes; dia++) {
+    const fecha     = new Date(anio, mes, dia);
+    const diaSemana = fecha.getDay();
+    const hoyInit   = new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate());
+    const esHoy     = fecha.getTime() === hoyInit.getTime();
+    if (diaSemana === 0 || fecha < hoyInit || (esHoy && horaCorteAlcanzada)) {
+      semana.push({ text: `${dia}`, callback_data: 'noop' });
+    } else {
+      const fs2 = `${String(dia).padStart(2,'0')}/${String(mes+1).padStart(2,'0')}/${anio}`;
+      semana.push({ text: `${dia}`, callback_data: `fecha_${fs2}` });
+    }
+    if (semana.length === 7) { botones.push([...semana]); semana = []; }
+  }
+  if (semana.length > 0) {
+    while (semana.length < 7) semana.push({ text: ' ', callback_data: 'noop' });
+    botones.push([...semana]);
+  }
+  const mesSig  = mes === 11 ? 0 : mes + 1;
+  const anioSig = mes === 11 ? anio + 1 : anio;
+  botones.push([
+    { text: '◀️ Ant', callback_data: `mes_${mes===0?11:mes-1}_${mes===0?anio-1:anio}` },
+    { text: 'Sig ▶️', callback_data: `mes_${mesSig}_${anioSig}` }
+  ]);
+  botones.push([{ text: '◀️ Volver a profesional', callback_data: 'volver_profesional' }]);
+  return { reply_markup: { inline_keyboard: botones } };
+};
+
+const cardResumen = (e, sede) =>
+  `┌──────────────────────┐\n│  ✨ *RESUMEN DE TU CITA*\n├──────────────────────┤\n` +
+  `│ ${e.servicio.emoji} *${e.servicio.nombre}*\n` +
+  `│ ${e.profesional ? `${e.profesional.emoji} ${e.profesional.nombre}  ·  ${e.profesional.rol}` : '👩 Por asignar'}\n` +
+  `│ 📅 ${e.fecha}  ·  ⏰ ${e.hora}\n` +
+  `│ 💰 $${e.servicio.precio.toLocaleString()} COP\n` +
+  `│ ⭐ +${e.servicio.puntos} puntos\n` +
+  `│ 📍 ${sede.nombre}\n└──────────────────────┘\n\n¿Todo bien? Confirma o edita 👇`;
+
+const cardConfirmada = (cita, servicio, prof, sede, puntosTotal) => {
+  const mapUrl = `https://maps.google.com/?q=${sede.lat},${sede.lng}`;
+  return (
+    `┌──────────────────────┐\n│  🎉 *¡CITA CONFIRMADA!* 🌸\n├──────────────────────┤\n` +
+    `│ ${servicio.emoji} *${servicio.nombre}*\n` +
+    `│ ${prof ? `${prof.emoji} ${prof.nombre}  ·  ${prof.rol}` : ''}\n` +
+    `│ 📅 ${cita.fecha}  ·  ⏰ ${cita.hora}\n` +
+    `│ 💰 $${servicio.precio.toLocaleString()} COP\n` +
+    `│ 📍 [${sede.nombre}](${mapUrl})\n` +
+    `│ 🆔 \`${cita.id.slice(0,8).toUpperCase()}\`\n` +
+    (puntosTotal ? `│ ⭐ Acumulados: *${puntosTotal} puntos*\n` : '') +
+    `└──────────────────────┘\n\n⏰ _Te recordaremos 24h y 1h antes_ 💕\n🌸 *¡Te esperamos con amor!*`
+  );
+};
+
+// ═══════════════════════════════════════════════════════════
+// MOSTRAR SELECCIÓN DE SEDE
+// ═══════════════════════════════════════════════════════════
+const mostrarSeleccionSede = (chatId, extra = '') => {
+  bot.sendMessage(chatId,
+    `${extra}🌸 *¿En cuál sede de Amate Spa te atendemos?*\n\nTenemos *${SEDES.length} sede${SEDES.length > 1 ? 's' : ''}* disponibles 💕`,
+    { parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSeleccionSede() } }
+  );
+};
+
+// ═══════════════════════════════════════════════════════════
+// HELPERS DE FECHA PARA REPORTES
+// ═══════════════════════════════════════════════════════════
+const strToDate = (fechaStr) => {
+  const [d, m, y] = (fechaStr || '').split('/');
+  if (!d || !m || !y) return null;
+  return new Date(parseInt(y), parseInt(m) - 1, parseInt(d));
+};
+
+const rangoFechas = (periodo) => {
+  const hoy    = new Date();
+  const inicio = new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate());
+  if (periodo === 'hoy')      return { desde: inicio, hasta: inicio };
+  if (periodo === 'semana') {
+    const lunes = new Date(inicio);
+    lunes.setDate(inicio.getDate() - ((inicio.getDay() + 6) % 7));
+    return { desde: lunes, hasta: inicio };
+  }
+  if (periodo === 'quincena') {
+    const quince = new Date(inicio);
+    quince.setDate(inicio.getDate() - 15);
+    return { desde: quince, hasta: inicio };
+  }
+  if (periodo === 'mes') {
+    const mesInicio = new Date(hoy.getFullYear(), hoy.getMonth(), 1);
+    return { desde: mesInicio, hasta: inicio };
+  }
+  if (periodo === 'todo') {
+    return { desde: new Date(2000, 0, 1), hasta: inicio };
+  }
+  return { desde: inicio, hasta: inicio };
+};
+
+const citasEnPeriodo = (citas, periodo) => {
+  const { desde, hasta } = rangoFechas(periodo);
+  return citas.filter(c => {
+    try {
+      const f = strToDate(c[5]);
+      if (!f) return false;
+      return f >= desde && f <= hasta;
+    } catch(e) { return false; }
+  });
+};
+
+const calcularIngresos = (lista) =>
+  lista.reduce((acc, c) => acc + getPrecioServicio(c[4]), 0);
+
+const sedesDelAdmin = (chatId) =>
+  SEDES.filter(s => String(s.adminChatId) === String(chatId));
+
+const botonesSedesReporte = (chatId, prefix) => {
+  const sedes = sedesDelAdmin(chatId);
+  const botones = [];
+  for (let i = 0; i < sedes.length; i += 2) {
+    const fila = [{ text: `${sedes[i].emoji} ${sedes[i].nombre}`, callback_data: `${prefix}_${sedes[i].id}` }];
+    if (sedes[i + 1]) fila.push({ text: `${sedes[i+1].emoji} ${sedes[i+1].nombre}`, callback_data: `${prefix}_${sedes[i+1].id}` });
+    botones.push(fila);
+  }
+  return botones;
+};
+
+// ✅ botonesPeriodo mantiene Estadísticas tal como estaba
+const botonesPeriodo = (prefix, sedeId) => ({
+  inline_keyboard: [
+    [
+      { text: '📅 Hoy',      callback_data: `${prefix}_${sedeId}_hoy`      },
+      { text: '📆 Semana',   callback_data: `${prefix}_${sedeId}_semana`   }
+    ],
+    [
+      { text: '📅 Quincena', callback_data: `${prefix}_${sedeId}_quincena` },
+      { text: '🗓 Mes',      callback_data: `${prefix}_${sedeId}_mes`      }
+    ],
+    [
+      { text: '📊 Estadísticas', callback_data: `${prefix}_${sedeId}_ia` },
+      { text: '◀️ Volver',       callback_data: `${prefix}_volver`       }
+    ]
+  ]
+});
+
+// ═══════════════════════════════════════════════════════════
+// REPORTE DETALLADO POR PROFESIONAL
+// ═══════════════════════════════════════════════════════════
+const generarReporteDetallado = async (chatId, sede, periodo) => {
+  const labels = {
+    hoy:      '📅 HOY',
+    semana:   '📆 ESTA SEMANA',
+    quincena: '🗓 ÚLTIMOS 15 DÍAS',
+    mes:      '🗓 ESTE MES',
+    todo:     '📊 TODO EL HISTORIAL'
+  };
+  const label = labels[periodo] || periodo.toUpperCase();
+
+  let todasLasCitas = [];
+  try {
+    const res = await sheets.spreadsheets.values.get({
+      spreadsheetId: sede.spreadsheetId,
+      range: `${SHEET_CITAS(sede)}!A2:L`,
+    });
+    todasLasCitas = res.data.values || [];
+  } catch (e) {
+    console.error('❌ leerCitas reporte:', e.message);
+  }
+
+  const { desde, hasta } = rangoFechas(periodo);
+  const enPeriodo = todasLasCitas.filter(fila => {
+    const fechaStr = fila[5] || '';
+    if (!fechaStr) return false;
+    const f = strToDate(fechaStr);
+    if (!f) return false;
+    const dDesde = new Date(desde.getFullYear(), desde.getMonth(), desde.getDate());
+    const dHasta = new Date(hasta.getFullYear(), hasta.getMonth(), hasta.getDate());
+    const dFila  = new Date(f.getFullYear(), f.getMonth(), f.getDate());
+    return dFila >= dDesde && dFila <= dHasta;
+  });
+
+  const asistio     = enPeriodo.filter(c => (c[7] || '').trim() === 'asistio');
+  const confirmadas = enPeriodo.filter(c => (c[7] || '').trim() === 'confirmada');
+  const canceladas  = enPeriodo.filter(c => (c[7] || '').trim() === 'cancelada');
+  const noAsistio   = enPeriodo.filter(c => (c[7] || '').trim() === 'no_asistio');
+  const reagendando = enPeriodo.filter(c => (c[7] || '').trim() === 'reagendando');
+  const otros = enPeriodo.filter(c => {
+    const e = (c[7] || '').trim();
+    return !['asistio','confirmada','cancelada','no_asistio','reagendando'].includes(e);
+  });
+
+  const ingresosEfectivos = calcularIngresos(asistio);
+  const ingresosPorCobrar = calcularIngresos(confirmadas);
+  const ingresosPerdidos  = calcularIngresos([...canceladas, ...noAsistio]);
+  const clientasUnicas    = new Set(enPeriodo.map(c => (c[2] || '').trim()).filter(Boolean)).size;
+
+  const porProf = {};
+  enPeriodo.forEach(c => {
+    const profId = String((c[9] || '').trim() || 'sin_asignar');
+    if (!porProf[profId]) {
+      porProf[profId] = { asistio: [], confirmadas: [], canceladas: [], noAsistio: [], srvAsistio: {}, srvCancelado: {} };
+    }
+    const estado = (c[7] || '').trim();
+    const srv    = (c[4] || '').trim();
+    if (estado === 'asistio') {
+      porProf[profId].asistio.push(c);
+      porProf[profId].srvAsistio[srv] = (porProf[profId].srvAsistio[srv] || 0) + 1;
+    } else if (estado === 'confirmada') {
+      porProf[profId].confirmadas.push(c);
+    } else if (estado === 'cancelada') {
+      porProf[profId].canceladas.push(c);
+      porProf[profId].srvCancelado[srv] = (porProf[profId].srvCancelado[srv] || 0) + 1;
+    } else if (estado === 'no_asistio') {
+      porProf[profId].noAsistio.push(c);
+    }
+  });
+
+  let texto =
+    `┌─────────────────────────┐\n` +
+    `│ 📊 *REPORTE ${label}*\n` +
+    `│ _${sede.emoji} ${sede.nombre}_\n` +
+    `├─────────────────────────┤\n` +
+    `│ 📋 Total en período: *${enPeriodo.length}*\n` +
+    `│ ✅ Asistió: *${asistio.length}*\n` +
+    `│ 🕐 Confirmadas: *${confirmadas.length}*\n` +
+    `│ ❌ Canceladas: *${canceladas.length}*\n` +
+    `│ 🚫 No asistió: *${noAsistio.length}*\n` +
+    (reagendando.length > 0 ? `│ 🔄 Reagendando: *${reagendando.length}*\n` : '') +
+    (otros.length > 0       ? `│ ⚠️ Otros estados: *${otros.length}*\n`     : '') +
+    `│ 👩 Clientas únicas: *${clientasUnicas}*\n` +
+    `├─────────────────────────┤\n` +
+    `│ 💰 Facturado (asistió):       *$${ingresosEfectivos.toLocaleString()}*\n` +
+    `│ 🕐 Por cobrar (confirmadas):  *$${ingresosPorCobrar.toLocaleString()}*\n` +
+    `│ 💔 Pérdidas (cancel+no asist): *$${ingresosPerdidos.toLocaleString()}*\n` +
+    `└─────────────────────────┘\n`;
+
+  if (enPeriodo.length === 0) {
+    texto += `\n_No hay citas registradas en este período_ 🌸`;
+    return texto;
+  }
+
+  texto += `\n👩‍💼 *DETALLE POR PROFESIONAL*\n`;
+
+  const entradas = Object.entries(porProf).sort((a, b) => {
+    const tA = a[1].asistio.length + a[1].confirmadas.length;
+    const tB = b[1].asistio.length + b[1].confirmadas.length;
+    return tB - tA;
+  });
+
+  for (const [profId, datos] of entradas) {
+    const prof    = sede.profesionales.find(p => String(p.id) === profId);
+    const nomProf = prof ? `${prof.emoji} *${prof.nombre}*` : `*Sin profesional asignado*`;
+    const ingAsistio = calcularIngresos(datos.asistio);
+    const ingConfirm = calcularIngresos(datos.confirmadas);
+    const perdProf   = calcularIngresos([...datos.canceladas, ...datos.noAsistio]);
+    const totalProf  = datos.asistio.length + datos.confirmadas.length +
+                       datos.canceladas.length + datos.noAsistio.length;
+    const topReal = Object.entries(datos.srvAsistio).sort((a, b) => b[1] - a[1])[0];
+    const topCanc = Object.entries(datos.srvCancelado).sort((a, b) => b[1] - a[1])[0];
+
+    texto += `\n━━━━━━━━━━━━━━━━━━━━━━━\n`;
+    texto += `${nomProf}  _(${totalProf} citas)_\n`;
+    if (datos.asistio.length > 0)
+      texto += `  ✅ Asistió: *${datos.asistio.length}*  →  *$${ingAsistio.toLocaleString()} COP*\n`;
+    if (datos.confirmadas.length > 0)
+      texto += `  🕐 Confirmadas: *${datos.confirmadas.length}*  →  *$${ingConfirm.toLocaleString()} COP*\n`;
+    if (datos.canceladas.length > 0)
+      texto += `  ❌ Canceladas: *${datos.canceladas.length}*  →  *-$${calcularIngresos(datos.canceladas).toLocaleString()} COP*\n`;
+    if (datos.noAsistio.length > 0)
+      texto += `  🚫 No asistió: *${datos.noAsistio.length}*  →  *-$${calcularIngresos(datos.noAsistio).toLocaleString()} COP*\n`;
+    if (perdProf > 0)
+      texto += `  💔 Pérdidas totales: *$${perdProf.toLocaleString()} COP*\n`;
+    if (topReal)
+      texto += `  🏆 Más realizado: _${topReal[0].split(' ').slice(0,3).join(' ')}_ (x${topReal[1]})\n`;
+    if (topCanc && datos.canceladas.length > 1)
+      texto += `  ⚠️ Más cancelado: _${topCanc[0].split(' ').slice(0,3).join(' ')}_ (x${topCanc[1]})\n`;
+  }
+
+  const srvGlobal = {};
+  asistio.forEach(c => { srvGlobal[c[4]] = (srvGlobal[c[4]] || 0) + 1; });
+  const topGlobal = Object.entries(srvGlobal).sort((a, b) => b[1] - a[1]).slice(0, 3);
+  if (topGlobal.length > 0) {
+    texto += `\n━━━━━━━━━━━━━━━━━━━━━━━\n💅 *Top servicios realizados:*\n`;
+    topGlobal.forEach(([srv, cnt], i) => {
+      const medalla = ['🥇','🥈','🥉'][i] || '▪️';
+      texto += `  ${medalla} ${srv.split(' ').slice(0,3).join(' ')} *(x${cnt})*\n`;
+    });
+  }
+
+  return texto;
+};
+
+const botonesPeriodoDetallado = (sedeId) => ({
+  inline_keyboard: [
+    [
+      { text: '📅 Hoy',      callback_data: `rpt2_${sedeId}_hoy`      },
+      { text: '📆 Semana',   callback_data: `rpt2_${sedeId}_semana`   }
+    ],
+    [
+      { text: '📅 Quincena', callback_data: `rpt2_${sedeId}_quincena` },
+      { text: '🗓 Mes',      callback_data: `rpt2_${sedeId}_mes`      }
+    ],
+    [
+      { text: '📊 Todo el historial', callback_data: `rpt2_${sedeId}_todo` }
+    ],
+    [{ text: '◀️ Volver', callback_data: 'rpt2_volver' }]
+  ]
+});
+
+// ═══════════════════════════════════════════════════════════
+// COMANDOS
+// ═══════════════════════════════════════════════════════════
+
+bot.onText(/\/start/, async (msg) => {
+  const chatId = msg.chat.id;
+  delete estadoUsuario[chatId];
+  const nombre = msg.from.first_name;
+  const { mostrarHub } = require('./utils/hubMenu');
+  mostrarHub(bot, chatId, nombre);
+});
+
+bot.onText(/\/reiniciar/, (msg) => {
+  const chatId = msg.chat.id;
+  const sedeId = estadoUsuario[chatId]?.sedeId;
+  estadoUsuario[chatId] = sedeId ? { sedeId } : {};
+  bot.sendMessage(chatId, `🔄 *Reiniciado.* Usa el menú para continuar 💕`,
+    { parse_mode: 'Markdown', ...menuPrincipal });
+});
+
+bot.onText(/^\/reporte$/, async (msg) => {
+  const chatId = msg.chat.id;
+  const sedes  = sedesDelAdmin(chatId);
+  if (sedes.length === 0) { bot.sendMessage(chatId, '❌ No tienes permisos de administrador.'); return; }
+  if (sedes.length === 1) {
+    bot.sendMessage(chatId,
+      `📊 *Reporte — ${sedes[0].emoji} ${sedes[0].nombre}*\n\n¿Qué período? 👇`,
+      { parse_mode: 'Markdown', reply_markup: botonesPeriodo('rpt', sedes[0].id) }
+    );
+  } else {
+    bot.sendMessage(chatId, `📊 *Reportes — ¿De qué sede?*`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSedesReporte(chatId, 'rpt_sede') } }
+    );
+  }
+});
+
+bot.onText(/^\/reporteprofesional$/, async (msg) => {
+  const chatId = msg.chat.id;
+  const sedes  = sedesDelAdmin(chatId);
+  if (sedes.length === 0) { bot.sendMessage(chatId, '❌ No tienes permisos de administrador.'); return; }
+  if (sedes.length === 1) {
+    bot.sendMessage(chatId,
+      `👩‍💼 *Reporte por Profesional — ${sedes[0].emoji} ${sedes[0].nombre}*\n\n¿Qué período? 👇`,
+      { parse_mode: 'Markdown', reply_markup: botonesPeriodoDetallado(sedes[0].id) }
+    );
+  } else {
+    bot.sendMessage(chatId, `👩‍💼 *Reporte por Profesional — ¿De qué sede?*`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSedesReporte(chatId, 'rpt2_sede') } }
+    );
+  }
+});
+
+bot.onText(/^\/visitasprofesional$/, async (msg) => {
+  const chatId = msg.chat.id;
+  const sedes  = sedesDelAdmin(chatId);
+  if (sedes.length === 0) { bot.sendMessage(chatId, '❌ No tienes permisos de administrador.'); return; }
+  if (sedes.length === 1) {
+    bot.sendMessage(chatId,
+      `👩‍💼 *Visitas por Profesional — ${sedes[0].emoji} ${sedes[0].nombre}*\n\n¿Qué período? 👇`,
+      { parse_mode: 'Markdown', reply_markup: botonesPeriodo('vp', sedes[0].id) }
+    );
+  } else {
+    bot.sendMessage(chatId, `👩‍💼 *Visitas por Profesional — ¿De qué sede?*`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSedesReporte(chatId, 'vp_sede') } }
+    );
+  }
+});
+
+bot.onText(/\/resenas|\/reseñas/, async (msg) => {
+  const chatId = msg.chat.id;
+  const sedes  = sedesDelAdmin(chatId);
+  if (sedes.length === 0) { bot.sendMessage(chatId, '❌ No tienes permisos de administrador.'); return; }
+  if (sedes.length === 1) { await mostrarReseñas(chatId, sedes[0]); }
+  else {
+    bot.sendMessage(chatId, `⭐ *Reseñas — ¿De qué sede?*`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSedesReporte(chatId, 'resenas_sede') } }
+    );
+  }
+});
+
+const mostrarReseñas = async (chatId, sede) => {
+  try {
+    const res = await sheets.spreadsheets.values.get({
+      spreadsheetId: sede.spreadsheetId, range: `${SHEET_RESEÑAS(sede)}!A2:G`,
+    });
+    const todas = res.data.values || [];
+    if (todas.length === 0) {
+      bot.sendMessage(chatId, `⭐ *Reseñas — ${sede.nombre}*\n\n_Sin reseñas aún_ 🌸`, { parse_mode: 'Markdown' });
+      return;
+    }
+    const ultimas      = todas.slice(-10).reverse();
+    const totalReseñas = todas.length;
+    const promedio     = (todas.reduce((acc, r) => acc + parseInt(r[5] || 0), 0) / totalReseñas).toFixed(1);
+    const estrellas    = '⭐'.repeat(Math.round(parseFloat(promedio)));
+    let texto = `⭐ *Reseñas — ${sede.nombre}*\n_Total: ${totalReseñas}  ·  Promedio: ${promedio} ${estrellas}_\n───────────────────\n`;
+    ultimas.forEach(r => {
+      const stars = '⭐'.repeat(parseInt(r[5] || 0));
+      texto += `\n${stars}\n👤 *${r[2] || 'Clienta'}* · ${r[0] || ''}\n${r[3] || ''}${r[4] ? `  ·  ${r[4]}` : ''}\n`;
+      if (r[6]) texto += `_"${r[6]}"_\n`;
+    });
+    if (totalReseñas > 10) texto += `\n_Mostrando las últimas 10 de ${totalReseñas}_ 💕`;
+    bot.sendMessage(chatId, texto, { parse_mode: 'Markdown' });
+  } catch(e) { bot.sendMessage(chatId, `❌ Error al leer reseñas: ${e.message}`); }
+};
+
+bot.onText(/\/agenda/, async (msg) => {
+  const chatId = msg.chat.id;
+  const sedes  = sedesDelAdmin(chatId);
+  if (sedes.length === 0) { bot.sendMessage(chatId, '❌ No tienes permisos de administrador.'); return; }
+  if (sedes.length === 1) { await mostrarAgenda(chatId, sedes[0]); }
+  else {
+    bot.sendMessage(chatId, `📅 *Agenda — ¿De qué sede?*`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSedesReporte(chatId, 'agenda_sede') } }
+    );
+  }
+});
+
+const mostrarAgenda = async (chatId, sede) => {
+  const hoy   = fechaHoyStr();
+  const citas = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+  const hoy_c = citas
+    .filter(c => c[5] === hoy && c[7] === 'confirmada')
+    .sort((a,b) => { try { return parsearFechaCita(a[5],a[6]) - parsearFechaCita(b[5],b[6]); } catch(e) { return 0; } });
+  if (hoy_c.length === 0) {
+    bot.sendMessage(chatId, `📅 *Agenda ${hoy}*\n\n_Sin citas para hoy_ 🌸`, { parse_mode: 'Markdown' });
+    return;
+  }
+  let texto = `📅 *Agenda ${hoy} — ${sede.nombre}*\n───────────────────\n`;
+  hoy_c.forEach((c, idx) => {
+    const prof = sede.profesionales.find(p => String(p.id) === String(c[9]));
+    texto += `\n*${idx+1}.* ⏰ ${c[6]}\n👤 ${c[2]}  📱 ${c[3]}\n${c[4]}\n${prof ? `${prof.emoji} ${prof.nombre}\n` : ''}`;
+  });
+  bot.sendMessage(chatId, texto, { parse_mode: 'Markdown' });
+};
+
+bot.onText(/\/validarcitas/, async (msg) => {
+  const chatId = msg.chat.id;
+  const sedes  = sedesDelAdmin(chatId);
+  if (sedes.length === 0) { bot.sendMessage(chatId, '❌ No tienes permisos de administrador.'); return; }
+  if (sedes.length === 1) { await mostrarValidarCitas(chatId, sedes[0]); }
+  else {
+    bot.sendMessage(chatId, `✅ *Validar citas — ¿De qué sede?*`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSedesReporte(chatId, 'validar_sede') } }
+    );
+  }
+});
+
+const mostrarValidarCitas = async (chatId, sede) => {
+  const hoy   = fechaHoyStr();
+  const citas = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+  const hoy_c = citas
+    .map((c, i) => ({ ...c, fila: i + 2 }))
+    .filter(c => c[5] === hoy && c[7] === 'confirmada')
+    .sort((a,b) => { try { return parsearFechaCita(a[5],a[6]) - parsearFechaCita(b[5],b[6]); } catch(e) { return 0; } });
+  if (hoy_c.length === 0) {
+    bot.sendMessage(chatId, `✅ *Validar citas — ${hoy}*\n\n_Sin citas para hoy_ 🌸`, { parse_mode: 'Markdown' });
+    return;
+  }
+  bot.sendMessage(chatId, `✅ *Validar asistencia — ${hoy}*\n_${sede.nombre}_\n\nMarca cada cita según lo que pasó 👇`, { parse_mode: 'Markdown' });
+  for (const c of hoy_c) {
+    const prof = sede.profesionales.find(p => String(p.id) === String(c[9]));
+    await bot.sendMessage(chatId,
+      `⏰ *${c[6]}*  ·  👤 ${c[2]}\n${c[4]}\n${prof ? `${prof.emoji} ${prof.nombre}` : ''}  ·  📱 ${c[3]}`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[
+        { text: '✅ Asistió',    callback_data: `asistio_${c.fila}`   },
+        { text: '❌ No asistió', callback_data: `noasistio_${c.fila}` },
+        { text: '🔄 Reagendar', callback_data: `reagendar_${c.fila}` },
+      ]]} }
+    );
+  }
+};
+
+bot.onText(/\/estadisticas/, async (msg) => {
+  const chatId = msg.chat.id;
+  const sedes  = sedesDelAdmin(chatId);
+  if (sedes.length === 0) { bot.sendMessage(chatId, '❌ No tienes permisos de administrador.'); return; }
+  if (sedes.length === 1) { await mostrarEstadisticas(chatId, sedes[0]); }
+  else {
+    bot.sendMessage(chatId, `📊 *Estadísticas — ¿De qué sede?*`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSedesReporte(chatId, 'stats_sede') } }
+    );
+  }
+});
+
+const mostrarEstadisticas = async (chatId, sede) => {
+  try {
+    bot.sendMessage(chatId, '⏳ Calculando estadísticas...', { parse_mode: 'Markdown' });
+    const [resPerf, resCitas] = await Promise.all([
+      sheets.spreadsheets.values.get({ spreadsheetId: sede.spreadsheetId, range: `${SHEET_PERFILES(sede)}!A2:G` }).catch(() => ({ data: { values: [] } })),
+      sheets.spreadsheets.values.get({ spreadsheetId: sede.spreadsheetId, range: `${SHEET_CITAS(sede)}!A2:L`    }).catch(() => ({ data: { values: [] } }))
+    ]);
+    const perfiles    = resPerf.data.values  || [];
+    const citas       = resCitas.data.values || [];
+    const confirmadas = citas.filter(c => c[7] === 'confirmada' || c[7] === 'asistio');
+    const canceladas  = citas.filter(c => c[7] === 'cancelada');
+    const noAsistio   = citas.filter(c => c[7] === 'no_asistio');
+    const topClientas = [...perfiles].sort((a,b) => parseInt(b[4]||0) - parseInt(a[4]||0)).slice(0, 5);
+    const srvCount = {};
+    confirmadas.forEach(c => { srvCount[c[4]] = (srvCount[c[4]] || 0) + 1; });
+    const topSrv    = Object.entries(srvCount).sort((a,b) => b[1]-a[1]).slice(0,5);
+    const mesActual = String(new Date().getMonth() + 1).padStart(2, '0');
+    const cumpleMes = perfiles.filter(p => { const c = p[2] || ''; return c.split('/')[1] === mesActual; });
+
+    let texto =
+      `┌──────────────────────┐\n│ 📊 *ESTADÍSTICAS GLOBALES*\n│ _${sede.nombre}_\n├──────────────────────┤\n` +
+      `│ 👩 Clientas registradas: *${perfiles.length}*\n│ 📋 Citas totales: *${citas.length}*\n` +
+      `│ ✅ Confirmadas: *${confirmadas.length}*\n│ ❌ Canceladas: *${canceladas.length}*\n` +
+      `│ 🚫 No asistieron: *${noAsistio.length}*\n` +
+      `│ 💰 Ingresos reales: *$${calcularIngresos(confirmadas).toLocaleString()} COP*\n` +
+      `│ 💔 Pérdidas estimadas: *$${calcularIngresos([...canceladas, ...noAsistio]).toLocaleString()} COP*\n` +
+      `├──────────────────────┤\n│ 🏆 *Top 5 clientas fieles:*\n`;
+    if (topClientas.length === 0) texto += `│   _Sin datos_\n`;
+    else topClientas.forEach((p, i) => {
+      const medalla = ['🥇','🥈','🥉','4️⃣','5️⃣'][i];
+      texto += `│ ${medalla} *${p[0]}*\n│    ${p[4]||0} visitas · ⭐${p[3]||0} pts\n`;
+    });
+    texto += `├──────────────────────┤\n│ 💅 *Top 5 servicios más pedidos:*\n`;
+    if (topSrv.length === 0) texto += `│   _Sin datos_\n`;
+    else topSrv.forEach(([srv, cnt], i) => {
+      const medalla = ['🥇','🥈','🥉','4️⃣','5️⃣'][i];
+      texto += `│ ${medalla} ${srv.split(' ').slice(0,3).join(' ')} *(x${cnt})*\n`;
+    });
+    texto += `├──────────────────────┤\n│ 🎂 Cumpleaños este mes: *${cumpleMes.length}*\n`;
+    if (cumpleMes.length > 0) {
+      cumpleMes.slice(0,3).forEach(p => { texto += `│   · ${p[0]} (${p[2]})\n`; });
+      if (cumpleMes.length > 3) texto += `│   _...y ${cumpleMes.length - 3} más_\n`;
+    }
+    texto += `└──────────────────────┘\n\n_/buscarclientas [nombre] para buscar una clienta_ 💕`;
+    bot.sendMessage(chatId, texto, { parse_mode: 'Markdown' });
+  } catch(e) { bot.sendMessage(chatId, `❌ Error: ${e.message}`); }
+};
+
+bot.onText(/\/buscarclientas (.+)/, async (msg, match) => {
+  const chatId   = msg.chat.id;
+  const sedes    = sedesDelAdmin(chatId);
+  if (sedes.length === 0) { bot.sendMessage(chatId, '❌ No tienes permisos de administrador.'); return; }
+  const sede     = sedes[0];
+  const busqueda = match[1].trim().toLowerCase();
+  try {
+    const [resPerf, resCitas] = await Promise.all([
+      sheets.spreadsheets.values.get({ spreadsheetId: sede.spreadsheetId, range: `${SHEET_PERFILES(sede)}!A2:G` }).catch(() => ({ data: { values: [] } })),
+      sheets.spreadsheets.values.get({ spreadsheetId: sede.spreadsheetId, range: `${SHEET_CITAS(sede)}!A2:L`    }).catch(() => ({ data: { values: [] } }))
+    ]);
+    const perfiles    = resPerf.data.values  || [];
+    const citas       = resCitas.data.values || [];
+    const encontradas = perfiles.filter(p => (p[0] || '').toLowerCase().includes(busqueda));
+    if (encontradas.length === 0) {
+      bot.sendMessage(chatId, `🔍 No encontré clientas con "*${match[1]}*" 💕`, { parse_mode: 'Markdown' });
+      return;
+    }
+    for (const p of encontradas.slice(0, 5)) {
+      const historial = citas
+        .filter(c => (c[2] || '').toLowerCase() === (p[0] || '').toLowerCase())
+        .sort((a,b) => { try { return (strToDate(b[5])||0) - (strToDate(a[5])||0); } catch(e) { return 0; } })
+        .slice(0, 5);
+      let texto =
+        `┌──────────────────────┐\n│ 👤 *${p[0]}*\n├──────────────────────┤\n` +
+        `│ 📱 ${p[1] || 'Sin teléfono'}\n│ 🎂 ${p[2] || 'Sin cumpleaños'}\n` +
+        `│ ⭐ Puntos: *${p[3] || 0}*\n│ 💅 Visitas: *${p[4] || 0}*\n│ 🌟 Último: ${p[5] || '—'}\n` +
+        `├──────────────────────┤\n│ 📋 *Últimas citas:*\n`;
+      if (historial.length === 0) texto += `│   _Sin citas registradas_\n`;
+      else historial.forEach(c => {
+        const estado = c[7] === 'confirmada' ? '✅' : c[7] === 'cancelada' ? '❌' : c[7] === 'no_asistio' ? '🚫' : '🔄';
+        texto += `│ ${estado} ${c[5]} ${c[6]}\n│   ${c[4]}\n`;
+      });
+      texto += `└──────────────────────┘`;
+      await bot.sendMessage(chatId, texto, { parse_mode: 'Markdown' });
+    }
+    if (encontradas.length > 5)
+      bot.sendMessage(chatId, `_...y ${encontradas.length - 5} clientas más. Sé más específico_ 💕`, { parse_mode: 'Markdown' });
+  } catch(e) { bot.sendMessage(chatId, `❌ Error: ${e.message}`); }
+});
+
+bot.onText(/\/ayudaadmin/, (msg) => {
+  const chatId = msg.chat.id;
+  const sedes  = sedesDelAdmin(chatId);
+  if (sedes.length === 0) { bot.sendMessage(chatId, '❌ No tienes permisos de administrador.'); return; }
+  bot.sendMessage(chatId,
+    `┌──────────────────────────┐\n│ 🛠 *COMANDOS ADMIN v3.2*\n├──────────────────────────┤\n` +
+    `│ 📊 *REPORTES*\n` +
+    `│ /reporte → General por período\n` +
+    `│ /reporteprofesional → Detallado:\n` +
+    `│   ✓ Citas por profesional\n` +
+    `│   ✓ Facturación por profesional\n` +
+    `│   ✓ Cancelaciones y pérdidas\n` +
+    `│   ✓ Períodos: Hoy/Semana/Quincena/Mes\n` +
+    `│ /visitasprofesional → Resumen rápido\n` +
+    `│ /estadisticas → Datos globales\n` +
+    `│\n├──────────────────────────┤\n` +
+    `│ ✅ *VALIDACIÓN*\n│ /validarcitas → Citas de hoy\n` +
+    `│\n├──────────────────────────┤\n` +
+    `│ 🔍 *BÚSQUEDA*\n│ /buscarclientas [nombre]\n` +
+    `│\n├──────────────────────────┤\n` +
+    `│ 📅 *AGENDA*\n│ /agenda · /reseñas\n` +
+    `└──────────────────────────┘\n\n_v3.2: Sin doble mensaje · Sin módulo IA_ ✅`,
+    { parse_mode: 'Markdown' }
+  );
+});
+
+// ═══════════════════════════════════════════════════════════
+// MENÚ PRINCIPAL
+// ═══════════════════════════════════════════════════════════
+const GRACIAS          = ['gracias','muchas gracias','thank','merci','grax','gracias!'];
+const PALABRAS_AGENDAR = ['agendar','reservar','quiero cita','pedir cita','turno','appointment'];
+const respuestasGracias = [
+  '🌸 ¡Con mucho gusto! Siempre a tu servicio 💕',
+  '✨ ¡Para ti lo que sea! Vuelve pronto 🌺',
+  '💕 ¡Gracias a ti por elegirnos! 🌸'
+];
+
+const menuPrincipal = {
+  reply_markup: {
+    keyboard: [
+      ['📅 Agendar Cita', '📋 Mis Citas'],
+      ['🎁 Combos & Paquetes', '⭐ Mis Puntos'],
+      ['📍 Ubicación', '📞 Contacto'],
+      ['❓ Preguntas Frecuentes', '🔄 Cambiar Sede']
+    ],
+    resize_keyboard: true
+  }
+};
+
+bot.onText(/📅 Agendar Cita/, async (msg) => {
+  const chatId = msg.chat.id;
+  const sede   = getSede(chatId);
+  if (!sede) {
+    estadoUsuario[chatId] = { pendienteAgendar: true };
+    bot.sendMessage(chatId, `📍 *Primero dime a cuál sede vas* y te muestro los servicios al instante 💕`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSeleccionSede() } });
+    return;
+  }
+  const citas   = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+  const activas = citas.filter(c => String(c[1]) === String(chatId) && c[7] === 'confirmada');
+  if (activas.length >= MAX_CITAS_ACTIVAS) {
+    bot.sendMessage(chatId,
+      `⚠️ Ya tienes *${activas.length} cita${activas.length>1?'s':''}* agendada${activas.length>1?'s':''}.\nMáximo: *${MAX_CITAS_ACTIVAS}* — ve a *📋 Mis Citas* para cancelar una 💕`,
+      { parse_mode: 'Markdown', ...menuPrincipal }); return;
+  }
+  const perfil = estadoUsuario[chatId]?.nombre
+    ? await leerPerfilPorNombre(sede.spreadsheetId, SHEET_PERFILES(sede), estadoUsuario[chatId].nombre)
+    : null;
+  if (perfil?.data[5]) {
+    const recomendaciones = await recomendarServicios(sede, perfil.data[0]);
+    let textoRec = '';
+    if (recomendaciones.length > 0) {
+      textoRec = `\n\n💡 *También te puede gustar:*\n`;
+      recomendaciones.forEach(r => {
+        const srv = SERVICIOS.find(s => s.nombre.toLowerCase().includes(r));
+        if (srv) textoRec += `${srv.emoji} ${srv.nombre}\n`;
+      });
+    }
+    bot.sendMessage(chatId,
+      `💕 *¡Hola de nuevo!*\nÚltimo servicio: *${perfil.data[5]}*\nVisitas: *${perfil.data[4] || 1}*  ·  Puntos: *${perfil.data[3] || 0}* ⭐${textoRec}\n\n¿Repetimos o pruebas algo nuevo? 🌸`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[
+        { text: `🔄 Repetir: ${perfil.data[5].split(' ').slice(0,2).join(' ')}`, callback_data: 'repetir_ultimo' },
+        { text: '✨ Ver todos los servicios', callback_data: 'ver_servicios' }
+      ]]} }
+    );
+  } else {
+    estadoUsuario[chatId] = { ...estadoUsuario[chatId], paso: 'elegir_servicio' };
+    bot.sendMessage(chatId, mensajeServicios(sede),
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: construirBotonesServicios() } }
+    );
+  }
+});
+
+bot.onText(/📋 Mis Citas/, async (msg) => {
+  const chatId = msg.chat.id;
+  const sede   = getSede(chatId);
+  if (!sede) { mostrarSeleccionSede(chatId, '📍 Primero elige tu sede:\n\n'); return; }
+  const citas    = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+  const misCitas = citas.filter(c => String(c[1]) === String(chatId) && c[7] === 'confirmada');
+  if (misCitas.length === 0) {
+    bot.sendMessage(chatId, `📋 *No tienes citas agendadas*\n\nUsa *📅 Agendar Cita* 💕`, { parse_mode: 'Markdown' }); return;
+  }
+  bot.sendMessage(chatId, `📋 *${misCitas.length} cita${misCitas.length>1?'s':''} en ${sede.nombre}* 🌸`, { parse_mode: 'Markdown' });
+  for (const c of misCitas) {
+    const prof    = sede.profesionales.find(p => String(p.id) === String(c[9]));
+    const fila    = citas.indexOf(c) + 2;
+    const precio  = getPrecioServicio(c[4]);
+    const esCombo = !!COMBOS.find(co => `${co.emoji} ${co.nombre}` === c[4]);
+    await bot.sendMessage(chatId,
+      `┌──────────────────────┐\n│ ${esCombo ? '🎁 ' : ''}${c[4]}\n` +
+      `│ ${prof ? `${prof.emoji} ${prof.nombre}  ·  ${prof.rol}` : '👩 Profesional por asignar'}\n` +
+      `│ 📅 ${c[5]}  ·  ⏰ ${c[6]}\n│ 💰 ${precio > 0 ? '$' + precio.toLocaleString() + ' COP' : 'Consultar'}\n` +
+      `│ 🆔 \`${c[0].slice(0,8).toUpperCase()}\`\n└──────────────────────┘`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[
+        { text: '🔄 Reagendar', callback_data: `reagendar_${fila}` },
+        { text: '❌ Cancelar',  callback_data: `cancelar_${fila}`  }
+      ]]} }
+    );
+  }
+});
+
+bot.onText(/🎁 Combos & Paquetes/, async (msg) => {
+  const chatId = msg.chat.id;
+  const sede   = getSede(chatId);
+  if (!sede) { mostrarSeleccionSede(chatId); return; }
+  const citas   = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+  const activas = citas.filter(c => String(c[1]) === String(chatId) && c[7] === 'confirmada');
+  if (activas.length >= MAX_CITAS_ACTIVAS) {
+    bot.sendMessage(chatId, `⚠️ Ya tienes *${activas.length} cita${activas.length>1?'s':''}* agendada${activas.length>1?'s':''}.\nVe a *📋 Mis Citas* para cancelar una 💕`, { parse_mode: 'Markdown', ...menuPrincipal }); return;
+  }
+  const botonesCombos = COMBOS.map(c => [{
+    text: `${c.emoji} ${c.nombre}  ·  $${(c.precio/1000).toFixed(0)}k  ·  ⭐${c.puntos}pts`,
+    callback_data: `combo_${c.id}`
+  }]);
+  botonesCombos.push([{ text: '◀️ Servicios individuales', callback_data: 'ver_servicios' }]);
+  bot.sendMessage(chatId,
+    `🎁 *Combos & Paquetes Especiales*\n───────────────────\n` +
+    COMBOS.map(c => `${c.emoji} *${c.nombre}*\n_${c.descripcion}_  ·  💰 $${c.precio.toLocaleString()}`).join('\n\n') +
+    `\n\n_Toca el que quieras agendar_ 💕`,
+    { parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesCombos } }
+  );
+});
+
+bot.onText(/⭐ Mis Puntos/, async (msg) => {
+  const chatId    = msg.chat.id;
+  const sede      = getSede(chatId);
+  if (!sede) { mostrarSeleccionSede(chatId); return; }
+  // v3.2: busca por nombre guardado en sesión (no por chatId)
+  const nombreSesion = estadoUsuario[chatId]?.nombre;
+  const perfil = nombreSesion
+    ? await leerPerfilPorNombre(sede.spreadsheetId, SHEET_PERFILES(sede), nombreSesion)
+    : null;
+  const puntos    = perfil ? parseInt(perfil.data[3] || 0) : 0;
+  const visitas   = perfil ? parseInt(perfil.data[4] || 0) : 0;
+  const descuento = Math.floor(puntos / PUNTOS_POR_DESCUENTO) * 10000;
+  const textoNombre = perfil ? `\n│ 👤 *${perfil.data[0]}*\n` : '';
+  bot.sendMessage(chatId,
+    `┌──────────────────────┐\n│ ⭐ *TUS PUNTOS AMATE SPA*\n├──────────────────────┤\n${textoNombre}` +
+    `│ ⭐ Puntos acumulados: *${puntos}*\n│ 💅 Visitas totales: *${visitas}*\n` +
+    `│ 💰 Descuento disponible: *$${descuento.toLocaleString()}*\n├──────────────────────┤\n` +
+    `│ Cada *${PUNTOS_POR_DESCUENTO} puntos* = $10.000 off\n│ Próximo en: *${PUNTOS_POR_DESCUENTO - (puntos % PUNTOS_POR_DESCUENTO)} pts*\n` +
+    `└──────────────────────┘\n\n${!perfil ? '_Agenda una cita para ver tus puntos_ 💕' : '_Sigue visitándonos para acumular más_ 🌸'}`,
+    { parse_mode: 'Markdown' }
+  );
+});
+
+bot.onText(/📍 Ubicación/, (msg) => {
+  const chatId = msg.chat.id;
+  const sede   = getSede(chatId);
+  if (!sede) { mostrarSeleccionSede(chatId); return; }
+  const mapUrl = `https://maps.google.com/?q=${sede.lat},${sede.lng}`;
+  bot.sendLocation(chatId, sede.lat, sede.lng);
+  bot.sendMessage(chatId,
+    `📍 *${sede.nombre}*\n\n🏠 [${sede.direccion}](${mapUrl})\n📱 ${sede.telefono}\n🕐 ${sede.horario}\n🚫 Domingos: Cerrado\n\n_Toca la dirección para abrir en Maps_ 🗺️`,
+    { parse_mode: 'Markdown', disable_web_page_preview: true }
+  );
+});
+
+bot.onText(/📞 Contacto/, (msg) => {
+  const chatId       = msg.chat.id;
+  const botonesSedes = SEDES.map(s => [{ text: `${s.emoji} ${s.nombre}`, callback_data: `contacto_sede_${s.id}` }]);
+  botonesSedes.push([{ text: '🏠 Menú principal', callback_data: 'contacto_menu' }]);
+  bot.sendMessage(chatId, `📞 *Contacto Amate Spa*\n───────────────────\n🌸 ¿De cuál sede? 💕`,
+    { parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSedes } }
+  );
+});
+
+bot.onText(/❓ Preguntas Frecuentes/, (msg) => {
+  bot.sendMessage(msg.chat.id,
+    `❓ *Preguntas Frecuentes*\n\n` +
+    `💳 *¿Aceptan tarjetas?*\n💬 Sí — tarjeta, efectivo y transferencia\n\n` +
+    `❌ *¿Puedo cancelar?*\n💬 Sí, hasta 2 horas antes sin costo — desde *📋 Mis Citas*\n\n` +
+    `🔄 *¿Puedo reagendar?*\n💬 Sí, desde *📋 Mis Citas* también\n\n` +
+    `⭐ *¿Cómo funcionan los puntos?*\n💬 Cada cita te da puntos. Cada ${PUNTOS_POR_DESCUENTO} puntos = $10.000 de descuento\n\n` +
+    `🎁 *¿Los combos también dan puntos?*\n💬 ¡Sí! Los combos dan más puntos\n\n` +
+    `🚗 *¿Parqueadero?*\n💬 Sí, gratuito para clientes\n\n` +
+    `📅 *¿Cuántas citas puedo tener?*\n💬 Máximo ${MAX_CITAS_ACTIVAS} citas activas\n\n` +
+    `_¿Otra duda? Escríbenos 💕_`,
+    { parse_mode: 'Markdown' }
+  );
+});
+
+bot.onText(/🔄 Cambiar Sede/, (msg) => {
+  const chatId = msg.chat.id;
+  estadoUsuario[chatId] = {};
+  mostrarSeleccionSede(chatId, '🔄 *Cambiando de sede...*\n\n');
+});
+
+// ═══════════════════════════════════════════════════════════
+// CALLBACKS
+// ═══════════════════════════════════════════════════════════
+bot.on('callback_query', async (query) => {
+  const chatId = query.message.chat.id;
+  const data   = query.data;
+  const msgId  = query.message.message_id;
+  bot.answerCallbackQuery(query.id);
+  if (data === 'noop') return;
+
+  // ══ HUB — Selector de negocio ════════════════════════════
+if (data === 'hub_spa') {
+  estadoUsuario[chatId] = { negocio: 'spa' };
+  const botonesSedes = SEDES.map(s => [{
+    text: `${s.emoji} ${s.nombre}  ·  ${s.direccion}`,
+    callback_data: `sede_${s.id}`
+  }]);
+  botonesSedes.push([{ text: '🏠 Ver todos los comercios', callback_data: 'volver_hub' }]);
+  bot.editMessageText(
+    `💆 *Amate Spa*\n\n¿A cuál sede vas hoy?`,
+    { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+      reply_markup: { inline_keyboard: botonesSedes } }
+  );
+  return;
+}
+
+if (data === 'hub_barberia') {
+  estadoUsuario[chatId] = { negocio: 'barberia' };
+  bot.editMessageText(
+    `✂️ *Barbería Kronos*\n\n_Próximamente disponible_ 🚧\n\nVolviendo al menú...`,
+    { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown' }
+  );
+  setTimeout(() => {
+    const { mostrarHub } = require('./utils/hubMenu');
+    mostrarHub(bot, chatId, 'de nuevo');
+  }, 1500);
+  return;
+}
+
+if (data === 'hub_domicilios') {
+  iniciarFlujoDomicilios(bot, chatId, estadoUsuario);
+  return;
+}
+
+// ══ Domicilios — agregar más productos ══════════════════
+  if (data === 'dom_agregar_mas') {
+    estadoUsuario[chatId].paso = 'pedir_productos';
+    bot.editMessageText(
+      `➕ *Escribe los productos adicionales:*\n_Ej: 2 leches, 1 chocolate_ 💕`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown' }
+    );
+    return;
+  }
+
+  // ══ Domicilios — limpiar carrito ═════════════════════════
+  if (data === 'dom_limpiar') {
+    estadoUsuario[chatId].carrito = [];
+    estadoUsuario[chatId].paso    = 'pedir_productos';
+    bot.editMessageText(
+      `🗑️ *Carrito limpiado.*\n\nEscribe tu pedido de nuevo 💕`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown' }
+    );
+    return;
+  }
+
+  // ══ Domicilios — confirmar → pedir pago ══════════════════
+  if (data === 'dom_confirmar') {
+    const carrito = estadoUsuario[chatId]?.carrito || [];
+    if (carrito.length === 0) {
+      bot.answerCallbackQuery(query.id, { text: '⚠️ El carrito está vacío.', show_alert: true });
+      return;
+    }
+    estadoUsuario[chatId].paso = 'elegir_pago';
+    pedirFormaPago(bot, chatId);
+    return;
+  }
+
+  // ══ Domicilios — forma de pago seleccionada ═══════════════
+  if (data.startsWith('dom_pago_')) {
+    const formas = {
+      dom_pago_efectivo:      '💵 EFECTIVO',
+      dom_pago_transferencia: '📲 TRANSFERENCIA',
+      dom_pago_tarjeta:       '💳 TARJETA',
+    };
+    estadoUsuario[chatId].formaPago = formas[data] || 'EFECTIVO';
+    estadoUsuario[chatId].paso      = 'pedir_nombre_dom';
+    bot.sendMessage(chatId,
+      `👤 ¿Cuál es tu *nombre completo*? 💕`,
+      { parse_mode: 'Markdown' }
+    );
+    return;
+  }
+
+  // ══ Domicilios — enviar pedido a Sheets ══════════════════
+ // ══ Domicilios — enviar pedido a Sheets ══════════════════
+  if (data === 'dom_enviar_pedido') {
+    const e = estadoUsuario[chatId];
+    if (!e?.nombre || !e?.telefono || !e?.direccion || !e?.carrito?.length) {
+      bot.answerCallbackQuery(query.id, { text: '⚠️ Faltan datos del pedido.', show_alert: true });
+      return;
+    }
+    try {
+      await bot.editMessageText('⏳ Enviando tu pedido...', { chat_id: chatId, message_id: msgId });
+      const { idPedido, filaInicio } = await escribirPedidoSheet(
+        sheets, DOMICILIOS_CONFIG.spreadsheetId, DOMICILIOS_CONFIG.sheetName,
+        { nombre: e.nombre, telefono: e.telefono, direccion: e.direccion, formaPago: e.formaPago, carrito: e.carrito }
+      );
+      const { calcularTotal, formatearCarrito } = require('./flows/domicilios/catalogoDomicilios');
+      const total = calcularTotal(e.carrito);
+      if (DOMICILIOS_CONFIG.adminChatId) {
+        bot.sendMessage(String(DOMICILIOS_CONFIG.adminChatId),
+          `🛵 *NUEVO PEDIDO #${idPedido}*\n` +
+          `👤 *${e.nombre}*\n📱 ${e.telefono}\n📍 ${e.direccion}\n💳 ${e.formaPago}\n` +
+          `───────────────────\n${formatearCarrito(e.carrito)}\n` +
+          `💰 TOTAL: *$${total.toLocaleString()} COP*`,
+          { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [
+            [{ text: '✅ Entregado', callback_data: `dom_entregado_${filaInicio}` },
+             { text: '❌ Cancelado', callback_data: `dom_cancelado_${filaInicio}` }]
+          ]}}
+        ).catch(() => {});
+      }
+      estadoUsuario[chatId] = { negocio: 'domicilios' };
+      bot.sendMessage(chatId,
+        `🚀 *¡PEDIDO ENVIADO!*\n🆔 Pedido *#${idPedido}*\n📍 ${e.direccion}\n💳 ${e.formaPago}\n💰 *$${total.toLocaleString()} COP*\n\n⏱ Tiempo estimado: *30-45 min*\n📞 Te contactaremos pronto 💕`,
+        { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [
+          [{ text: '🛵 Hacer otro pedido', callback_data: 'hub_domicilios' }],
+          [{ text: '🏠 Menú principal',    callback_data: 'volver_hub'     }]
+        ]}}
+      );
+    } catch (err) {
+      console.error('Error pedido:', err.message);
+      bot.sendMessage(chatId, `⚠️ Error al enviar. Contáctanos: 📱 ${DOMICILIOS_CONFIG.telefono} 💕`, { parse_mode: 'Markdown' });
+    }
+    return;
+  }
+
+  // ══ Domicilios — editar pedido ════════════════════════════
+  if (data === 'dom_editar') {
+    estadoUsuario[chatId].carrito = [];
+    estadoUsuario[chatId].paso    = 'pedir_productos';
+    bot.editMessageText(
+      `✏️ *Editando pedido*\nEscribe los productos de nuevo 💕`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown' }
+    );
+    return;
+  }
+
+  if (data.startsWith('dom_entregado_')) {
+    const fila = parseInt(data.replace('dom_entregado_', ''));
+    await actualizarEstadoPedido(sheets, DOMICILIOS_CONFIG.spreadsheetId, DOMICILIOS_CONFIG.sheetName, fila, 'ENTREGADO');
+    bot.editMessageReplyMarkup({ inline_keyboard: [[{ text: '✅ ENTREGADO ✔', callback_data: 'noop' }]] }, { chat_id: chatId, message_id: msgId });
+    return;
+  }
+
+  if (data.startsWith('dom_cancelado_')) {
+    const fila = parseInt(data.replace('dom_cancelado_', ''));
+    await actualizarEstadoPedido(sheets, DOMICILIOS_CONFIG.spreadsheetId, DOMICILIOS_CONFIG.sheetName, fila, 'CANCELADO');
+    bot.editMessageReplyMarkup({ inline_keyboard: [[{ text: '❌ CANCELADO ✔', callback_data: 'noop' }]] }, { chat_id: chatId, message_id: msgId });
+    return;
+  }
+
+  // ══ Domicilios — cancelar pedido ═════════════════════════
+  if (data === 'dom_cancelar') {
+    estadoUsuario[chatId] = { negocio: 'domicilios' };
+    bot.editMessageText(
+      `❌ *Pedido cancelado.*\n\nEscribe /start para volver al menú 💕`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown' }
+    );
+    return;
+  }
+
+if (data === 'hub_supermercado') {
+  estadoUsuario[chatId] = { negocio: 'supermercado' };
+  bot.editMessageText(
+    `🛒 *Supermercado*\n\n_Próximamente disponible_ 🚧`,
+    { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown' }
+  );
+  return;
+}
+
+  // ══ Reporte detallado por profesional (rpt2) ═════════════
+  if (data.startsWith('rpt2_sede_')) {
+    const sedeId = parseInt(data.replace('rpt2_sede_', ''));
+    const sede   = SEDES.find(s => s.id === sedeId && String(s.adminChatId) === String(chatId));
+    if (!sede) return;
+    bot.editMessageText(
+      `👩‍💼 *Reporte por Profesional — ${sede.emoji} ${sede.nombre}*\n\n¿Qué período? 👇`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: botonesPeriodoDetallado(sede.id) }
+    );
+    return;
+  }
+
+  if (data.match(/^rpt2_\d+_(hoy|semana|quincena|mes|todo)$/)) {
+    const partes  = data.split('_');
+    const sedeId  = parseInt(partes[1]);
+    const periodo = partes[2];
+    const sede    = SEDES.find(s => s.id === sedeId && String(s.adminChatId) === String(chatId));
+    if (!sede) return;
+    try {
+      await bot.editMessageText('⏳ Leyendo datos del sheet...', { chat_id: chatId, message_id: msgId });
+      const texto = await generarReporteDetallado(chatId, sede, periodo);
+      if (texto.length <= 4000) {
+        await bot.editMessageText(texto, {
+          chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+          reply_markup: botonesPeriodoDetallado(sede.id)
+        });
+      } else {
+        const mitad = Math.floor(texto.length / 2);
+        const corte = texto.lastIndexOf('\n', mitad);
+        await bot.editMessageText(texto.slice(0, corte), { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown' });
+        await bot.sendMessage(chatId, texto.slice(corte), { parse_mode: 'Markdown', reply_markup: botonesPeriodoDetallado(sede.id) });
+      }
+    } catch(e) { bot.sendMessage(chatId, `❌ Error al generar reporte: ${e.message}`); }
+    return;
+  }
+
+  if (data === 'rpt2_volver') {
+    const sedes = sedesDelAdmin(chatId);
+    if (sedes.length === 1) {
+      bot.editMessageText(
+        `👩‍💼 *Reporte por Profesional — ${sedes[0].emoji} ${sedes[0].nombre}*\n\n¿Qué período? 👇`,
+        { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: botonesPeriodoDetallado(sedes[0].id) }
+      );
+    } else {
+      bot.editMessageText(`👩‍💼 *Reporte por Profesional — ¿De qué sede?*`,
+        { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+          reply_markup: { inline_keyboard: botonesSedesReporte(chatId, 'rpt2_sede') } }
+      );
+    }
+    return;
+  }
+
+  // ══ Reportes generales (rpt) ═════════════════════════════
+  if (data.startsWith('rpt_sede_')) {
+    const sedeId = parseInt(data.replace('rpt_sede_', ''));
+    const sede   = SEDES.find(s => s.id === sedeId && String(s.adminChatId) === String(chatId));
+    if (!sede) return;
+    bot.editMessageText(`📊 *Reporte — ${sede.emoji} ${sede.nombre}*\n\n¿Qué período? 👇`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: botonesPeriodo('rpt', sede.id) }
+    );
+    return;
+  }
+
+  if (data.match(/^rpt_\d+_(hoy|semana|quincena|mes)$/)) {
+    const partes  = data.split('_');
+    const sedeId  = parseInt(partes[1]);
+    const periodo = partes[2];
+    const sede    = SEDES.find(s => s.id === sedeId && String(s.adminChatId) === String(chatId));
+    if (!sede) return;
+    try {
+      await bot.editMessageText('⏳ Calculando reporte...', { chat_id: chatId, message_id: msgId });
+      const citas       = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+      const enPeriodo   = citasEnPeriodo(citas, periodo);
+      const confirmadas = enPeriodo.filter(c => c[7] === 'confirmada' || c[7] === 'asistio');
+      const canceladas  = enPeriodo.filter(c => c[7] === 'cancelada'  || c[7] === 'no_asistio');
+      const labels      = { hoy: 'HOY', semana: 'ESTA SEMANA', quincena: 'ÚLTIMOS 15 DÍAS', mes: 'ESTE MES' };
+      const porProf     = {};
+      confirmadas.forEach(c => {
+        const id = String(c[9]);
+        if (!porProf[id]) porProf[id] = { citas: 0, ingresos: 0 };
+        porProf[id].citas++;
+        porProf[id].ingresos += getPrecioServicio(c[4]);
+      });
+      const clientasUnicas = new Set(confirmadas.map(c => c[2])).size;
+      let texto =
+        `┌──────────────────────┐\n│ 📊 *REPORTE ${labels[periodo]}*\n│ _${sede.nombre}_\n├──────────────────────┤\n` +
+        `│ 📋 Total: *${enPeriodo.length}*  ·  ✅ Realizadas: *${confirmadas.length}*\n` +
+        `│ ❌ Canceladas/No asist: *${canceladas.length}*\n│ 👩 Clientas únicas: *${clientasUnicas}*\n` +
+        `│ 💰 Ingresos reales: *$${calcularIngresos(confirmadas).toLocaleString()} COP*\n` +
+        `│ 💔 Pérdidas: *$${calcularIngresos(canceladas).toLocaleString()} COP*\n` +
+        `├──────────────────────┤\n│ 👩‍💼 *Por profesional:*\n`;
+      if (Object.keys(porProf).length === 0) texto += `│   _Sin datos_\n`;
+      else Object.entries(porProf).sort((a,b) => b[1].citas - a[1].citas).forEach(([profId, datos]) => {
+        const prof = sede.profesionales.find(p => String(p.id) === profId);
+        const nom  = prof ? `${prof.emoji} ${prof.nombre}` : `Prof. #${profId}`;
+        texto += `│   ${nom}\n│   ↳ ${datos.citas} cita${datos.citas!==1?'s':''}  ·  $${datos.ingresos.toLocaleString()}\n`;
+      });
+      texto += `└──────────────────────┘\n\n_/reporteprofesional para ver detalles_ 💕`;
+      await bot.editMessageText(texto, {
+        chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+        reply_markup: botonesPeriodo('rpt', sede.id)
+      });
+    } catch(e) { bot.sendMessage(chatId, `❌ Error: ${e.message}`); }
+    return;
+  }
+
+  // ══ Estadísticas (botón dentro de /reporte) ═══════════════
+  if (data.match(/^rpt_\d+_ia$/)) {
+    const partes = data.split('_');
+    const sedeId = parseInt(partes[1]);
+    const sede   = SEDES.find(s => s.id === sedeId && String(s.adminChatId) === String(chatId));
+    if (!sede) return;
+    try {
+      await bot.editMessageText('📊 Calculando estadísticas...', { chat_id: chatId, message_id: msgId });
+      const citas    = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+      const perfiles = await sheets.spreadsheets.values.get({
+        spreadsheetId: sede.spreadsheetId, range: `${SHEET_PERFILES(sede)}!A2:G`
+      }).then(r => r.data.values || []).catch(() => []);
+      const confirmadas = citas.filter(c => c[7] === 'confirmada' || c[7] === 'asistio');
+      const horasPopulares = {};
+      confirmadas.forEach(c => { horasPopulares[c[6]] = (horasPopulares[c[6]] || 0) + 1; });
+      const topHoras = Object.entries(horasPopulares).sort((a,b) => b[1]-a[1]).slice(0,3).map(([h,n]) => `${h} (${n} citas)`);
+      const srvPop = {};
+      confirmadas.slice(-50).forEach(c => { srvPop[c[4]] = (srvPop[c[4]] || 0) + 1; });
+      const tendencias = Object.entries(srvPop).sort((a,b) => b[1]-a[1]).slice(0,3).map(([s,n]) => `${s.split(' ').slice(0,2).join(' ')} (x${n})`);
+      const clientesFrecuentes = perfiles.filter(p => parseInt(p[4]||0) >= 3).length;
+      const retencion = perfiles.length > 0 ? (clientesFrecuentes / perfiles.length * 100).toFixed(1) : 0;
+      let texto =
+        `┌──────────────────────┐\n│ 📊 *ESTADÍSTICAS DETALLADAS*\n│ _${sede.nombre}_\n├──────────────────────┤\n│ ⏰ *Horas más solicitadas:*\n`;
+      topHoras.forEach(h => { texto += `│   • ${h}\n`; });
+      texto += `├──────────────────────┤\n│ 📈 *Tendencias recientes:*\n`;
+      tendencias.forEach(t => { texto += `│   • ${t}\n`; });
+      texto +=
+        `├──────────────────────┤\n│ 👥 *Análisis clientas:*\n` +
+        `│   • Retención: *${retencion}%*\n│   • Frecuentes (3+): *${clientesFrecuentes}*  ·  Total: *${perfiles.length}*\n` +
+        `├──────────────────────┤\n│ 💡 *Recomendaciones:*\n`;
+      if (parseFloat(retencion) < 30) texto += `│   • Refuerza programa de fidelización\n`;
+      if (topHoras.length > 0) texto += `│   • Mayor demanda: ${topHoras[0]?.split(' ')[0]}\n`;
+      if (tendencias.length > 0) texto += `│   • Servicio tendencia: ${tendencias[0]?.split(' ')[0]}\n`;
+      texto += `└──────────────────────┘`;
+      await bot.editMessageText(texto, { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: botonesPeriodo('rpt', sede.id) });
+    } catch(e) { bot.sendMessage(chatId, `❌ Error: ${e.message}`); }
+    return;
+  }
+
+  if (data === 'rpt_volver') {
+    const sedes = sedesDelAdmin(chatId);
+    bot.editMessageText(`📊 *Reportes — ¿De qué sede?*`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSedesReporte(chatId, 'rpt_sede') } }
+    );
+    return;
+  }
+
+  // ══ Visitas por profesional (vp) ═════════════════════════
+  if (data.startsWith('vp_sede_')) {
+    const sedeId = parseInt(data.replace('vp_sede_', ''));
+    const sede   = SEDES.find(s => s.id === sedeId && String(s.adminChatId) === String(chatId));
+    if (!sede) return;
+    bot.editMessageText(`👩‍💼 *Visitas — ${sede.emoji} ${sede.nombre}*\n\n¿Qué período? 👇`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: botonesPeriodo('vp', sede.id) }
+    );
+    return;
+  }
+
+  if (data.match(/^vp_\d+_(hoy|semana|quincena|mes)$/)) {
+    const partes  = data.split('_');
+    const sedeId  = parseInt(partes[1]);
+    const periodo = partes[2];
+    const sede    = SEDES.find(s => s.id === sedeId && String(s.adminChatId) === String(chatId));
+    if (!sede) return;
+    try {
+      await bot.editMessageText('⏳ Calculando...', { chat_id: chatId, message_id: msgId });
+      const citas     = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+      const enPeriodo = citasEnPeriodo(citas, periodo);
+      const labels    = { hoy: 'HOY', semana: 'ESTA SEMANA', quincena: 'ÚLTIMOS 15 DÍAS', mes: 'ESTE MES' };
+      if (enPeriodo.length === 0) {
+        await bot.editMessageText(`👩‍💼 *Visitas — ${labels[periodo]}*\n_${sede.emoji} ${sede.nombre}_\n\n_Sin citas_ 🌸`,
+          { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: botonesPeriodo('vp', sede.id) }); return;
+      }
+      const porProf = {};
+      enPeriodo.forEach(c => { const id = String(c[9]); if (!porProf[id]) porProf[id] = []; porProf[id].push(c); });
+      let texto = `👩‍💼 *Visitas — ${labels[periodo]}*\n_${sede.emoji} ${sede.nombre}_\n───────────────────\n`;
+      Object.entries(porProf).sort((a,b) => b[1].length - a[1].length).forEach(([profId, citasProf]) => {
+        const prof    = sede.profesionales.find(p => String(p.id) === profId);
+        const nomP    = prof ? `${prof.emoji} *${prof.nombre}*` : `*Prof. #${profId}*`;
+        const ingProf = calcularIngresos(citasProf.filter(c => c[7] === 'confirmada' || c[7] === 'asistio'));
+        const srvCount = {};
+        citasProf.forEach(c => { srvCount[c[4]] = (srvCount[c[4]] || 0) + 1; });
+        texto += `\n${nomP}  ·  ${citasProf.length} citas  ·  $${ingProf.toLocaleString()}\n`;
+        Object.entries(srvCount).sort((a,b) => b[1]-a[1]).forEach(([srv, cnt]) => {
+          texto += `   · ${srv.split(' ').slice(0,3).join(' ')} *(x${cnt})*\n`;
+        });
+      });
+      texto += `\n───────────────────\n_Total: ${enPeriodo.length} citas_ 💕`;
+      await bot.editMessageText(texto, { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: botonesPeriodo('vp', sede.id) });
+    } catch(e) { bot.sendMessage(chatId, `❌ Error: ${e.message}`); }
+    return;
+  }
+
+  // ══ Estadísticas dentro de /visitasprofesional ════════════
+  if (data.match(/^vp_\d+_ia$/)) {
+    const partes = data.split('_');
+    const sedeId = parseInt(partes[1]);
+    const sede   = SEDES.find(s => s.id === sedeId && String(s.adminChatId) === String(chatId));
+    if (!sede) return;
+    await bot.editMessageText('⏳ Calculando...', { chat_id: chatId, message_id: msgId });
+    await mostrarEstadisticas(chatId, sede);
+    return;
+  }
+
+  if (data === 'vp_volver') {
+    const sedes = sedesDelAdmin(chatId);
+    bot.editMessageText(`👩‍💼 *Visitas — ¿De qué sede?*`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSedesReporte(chatId, 'vp_sede') } }
+    );
+    return;
+  }
+
+  // ══ Agenda, validar, stats, reseñas ══════════════════════
+  if (data.startsWith('agenda_sede_')) {
+    const sede = SEDES.find(s => s.id === parseInt(data.replace('agenda_sede_','')) && String(s.adminChatId) === String(chatId));
+    if (!sede) return;
+    await bot.editMessageText('⏳ Cargando...', { chat_id: chatId, message_id: msgId });
+    await mostrarAgenda(chatId, sede); return;
+  }
+  if (data.startsWith('validar_sede_')) {
+    const sede = SEDES.find(s => s.id === parseInt(data.replace('validar_sede_','')) && String(s.adminChatId) === String(chatId));
+    if (!sede) return;
+    await bot.editMessageText('⏳ Cargando...', { chat_id: chatId, message_id: msgId });
+    await mostrarValidarCitas(chatId, sede); return;
+  }
+  if (data.startsWith('stats_sede_')) {
+    const sede = SEDES.find(s => s.id === parseInt(data.replace('stats_sede_','')) && String(s.adminChatId) === String(chatId));
+    if (!sede) return;
+    await bot.editMessageText('⏳ Calculando...', { chat_id: chatId, message_id: msgId });
+    await mostrarEstadisticas(chatId, sede); return;
+  }
+  if (data.startsWith('resenas_sede_')) {
+    const sede = SEDES.find(s => s.id === parseInt(data.replace('resenas_sede_','')) && String(s.adminChatId) === String(chatId));
+    if (!sede) return;
+    await bot.editMessageText('⏳ Cargando...', { chat_id: chatId, message_id: msgId });
+    await mostrarReseñas(chatId, sede); return;
+  }
+
+  // ══ Validar asistencia ════════════════════════════════════
+  if (data.startsWith('asistio_') || data.startsWith('noasistio_')) {
+    const sedeAdmin = SEDES.find(s => String(s.adminChatId) === String(chatId));
+    if (!sedeAdmin) return;
+    const fila    = parseInt(data.split('_')[1]);
+    const asistio = data.startsWith('asistio_');
+    await actualizarCita(sedeAdmin.spreadsheetId, SHEET_CITAS(sedeAdmin), fila, 'H', asistio ? 'asistio' : 'no_asistio');
+    bot.editMessageReplyMarkup(
+      { inline_keyboard: [[{ text: asistio ? '✅ Asistió ✔' : '🚫 No asistió ✔', callback_data: 'noop' }]] },
+      { chat_id: chatId, message_id: msgId }
+    );
+    return;
+  }
+
+  // ══ Selección de sede ═════════════════════════════════════
+  if (data.startsWith('sede_')) {
+    const sede    = SEDES.find(s => s.id === parseInt(data.split('_')[1]));
+    if (!sede) return;
+    const pendiente = estadoUsuario[chatId]?.pendienteAgendar;
+    estadoUsuario[chatId] = { sedeId: sede.id };
+    bot.editMessageText(
+      `${sede.emoji} *${sede.nombre}* ✅\n\n📍 ${sede.direccion}\n📱 ${sede.telefono}`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown' }
+    );
+    if (pendiente) {
+      estadoUsuario[chatId].paso = 'elegir_servicio';
+      setTimeout(() => bot.sendMessage(chatId, mensajeServicios(sede),
+        { parse_mode: 'Markdown', reply_markup: { inline_keyboard: construirBotonesServicios() } }
+      ), 500);
+    } else {
+      setTimeout(() => bot.sendMessage(chatId,
+        `🌸 *¡Bienvenida a ${sede.nombre}!* ¿En qué te ayudamos? 💕`,
+        { parse_mode: 'Markdown', ...menuPrincipal }
+      ), 500);
+    }
+    return;
+  }
+
+  const sede = getSede(chatId);
+  if (!sede) { mostrarSeleccionSede(chatId); return; }
+
+  if (data === 'ver_servicios') {
+    estadoUsuario[chatId].paso = 'elegir_servicio';
+    bot.sendMessage(chatId, mensajeServicios(sede),
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: construirBotonesServicios() } }); return;
+  }
+
+  if (data === 'ver_combos') {
+    const botonesCombos = COMBOS.map(c => [{
+      text: `${c.emoji} ${c.nombre}  ·  $${(c.precio/1000).toFixed(0)}k  ·  ⭐${c.puntos}pts`,
+      callback_data: `combo_${c.id}`
+    }]);
+    botonesCombos.push([{ text: '◀️ Volver a servicios', callback_data: 'volver_servicios' }]);
+    bot.editMessageText(
+      `🎁 *Combos con Descuento*\n───────────────────\n` + COMBOS.map(c => `${c.emoji} *${c.nombre}*\n_${c.descripcion}_`).join('\n\n'),
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesCombos } }
+    ); return;
+  }
+
+  if (data.startsWith('combo_')) {
+    const comboId = data.replace('combo_', '');
+    const combo   = COMBOS.find(c => c.id === comboId);
+    if (!combo) return;
+    const servicioCombo = { id: comboId, emoji: combo.emoji, nombre: combo.nombre, precio: combo.precio, duracion: combo.duracion, puntos: combo.puntos, esCombo: true };
+    estadoUsuario[chatId] = { ...estadoUsuario[chatId], paso: 'elegir_profesional', servicio: servicioCombo };
+    bot.editMessageText(
+      `${combo.emoji} *${combo.nombre}*\n_${combo.descripcion}_\n───────────────────\n👇 *Elige tu profesional:* 💕`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: construirBotonesProfesionales({ id: combo.servicios[0], especialidades: [] }, sede.profesionales) } }
+    ); return;
+  }
+
+  if (data === 'repetir_ultimo') {
+    // v3.2: busca perfil por nombre de sesión
+    const nombreSesion = estadoUsuario[chatId]?.nombre;
+    const perfil       = nombreSesion
+      ? await leerPerfilPorNombre(sede.spreadsheetId, SHEET_PERFILES(sede), nombreSesion)
+      : null;
+    const ultimoNombre = perfil?.data[5];
+    const servicio     = SERVICIOS.find(s => `${s.emoji} ${s.nombre}` === ultimoNombre);
+    if (!servicio) {
+      estadoUsuario[chatId].paso = 'elegir_servicio';
+      bot.sendMessage(chatId, mensajeServicios(sede),
+        { parse_mode: 'Markdown', reply_markup: { inline_keyboard: construirBotonesServicios() } }); return;
+    }
+    estadoUsuario[chatId] = { ...estadoUsuario[chatId], paso: 'elegir_profesional', servicio };
+    bot.editMessageText(mensajeProfesionales(servicio),
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: construirBotonesProfesionales(servicio, sede.profesionales) } }); return;
+  }
+
+  if (data === 'volver_servicios') {
+    estadoUsuario[chatId].paso = 'elegir_servicio';
+    delete estadoUsuario[chatId].profesional;
+    bot.editMessageText(mensajeServicios(sede),
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: construirBotonesServicios() } }); return;
+  }
+
+  if (data === 'volver_profesional') {
+    const servicio = estadoUsuario[chatId]?.servicio;
+    if (!servicio) return;
+    estadoUsuario[chatId].paso = 'elegir_profesional';
+    delete estadoUsuario[chatId].fecha;
+    bot.editMessageText(mensajeProfesionales(servicio),
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: construirBotonesProfesionales(servicio, sede.profesionales) } }); return;
+  }
+
+  if (data.startsWith('srv_')) {
+    const servicio = SERVICIOS.find(s => s.id === parseInt(data.split('_')[1]));
+    if (!servicio) return;
+    if (servicio.foto) bot.sendPhoto(chatId, servicio.foto, { caption: `${servicio.emoji} *${servicio.nombre}*\n_¡Así quedará!_ ✨`, parse_mode: 'Markdown' }).catch(() => {});
+    estadoUsuario[chatId] = { ...estadoUsuario[chatId], paso: 'elegir_profesional', servicio };
+    bot.editMessageText(mensajeProfesionales(servicio),
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: construirBotonesProfesionales(servicio, sede.profesionales) } }); return;
+  }
+
+  if (data.startsWith('prof_')) {
+    const profId      = parseInt(data.split('_')[1]);
+    const profesional = sede.profesionales.find(p => p.id === profId);
+    if (!profesional) return;
+    estadoUsuario[chatId].profesional = profesional;
+    estadoUsuario[chatId].paso        = 'elegir_fecha';
+    const hoy = new Date();
+    const horaOptima = await predecirHoraOptima(sede, estadoUsuario[chatId].servicio?.id, hoy);
+    let mensaje = `${profesional.emoji} *${profesional.nombre}*  ·  ${profesional.rol}\n\n📅 *Elige la fecha:*\n_Toca el día que prefieres_ 💕`;
+    if (horaOptima) mensaje += `\n\n💡 *Hora más solicitada:* ${horaOptima}`;
+    bot.editMessageText(mensaje,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', ...generarCalendario(hoy.getMonth(), hoy.getFullYear()) }); return;
+  }
+
+  if (data.startsWith('mes_')) {
+    const [, mes, anio] = data.split('_');
+    bot.editMessageReplyMarkup(generarCalendario(parseInt(mes), parseInt(anio)).reply_markup, { chat_id: chatId, message_id: msgId }); return;
+  }
+
+  if (data.startsWith('fecha_')) {
+    const fecha     = data.replace('fecha_', '');
+    const diaSemana = new Date(fecha.split('/').reverse().join('-')).getDay();
+    const horas     = diaSemana === 6 ? HORAS_SABADO : HORAS_SEMANA;
+    const profId    = estadoUsuario[chatId]?.profesional?.id;
+    const ocupadas  = await horasOcupadasProfesional(sede.spreadsheetId, SHEET_CITAS(sede), fecha, profId);
+    const pasadas   = new Set();
+    const ahora     = new Date();
+    const hoyStr    = fechaHoyStr();
+    if (fecha === hoyStr) {
+      const limiteMin = new Date(ahora.getTime() + MIN_ANTICIPACION_H * 60 * 60 * 1000);
+      horas.forEach(h => { try { const hc = parsearFechaCita(fecha, h); if (hc <= limiteMin) pasadas.add(h); } catch(e) {} });
+      const horasLibres = horas.filter(h => !pasadas.has(h) && !ocupadas.has(h));
+      if (horasLibres.length === 0) {
+        bot.editMessageText(
+          `📅 *${fecha}*\n\n⚠️ *Ya no hay horarios disponibles para hoy*\n_Se necesitan al menos *${MIN_ANTICIPACION_H}h* de anticipación_ ⏰\n\nSelecciona otro día 👇`,
+          { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', ...generarCalendario(ahora.getMonth(), ahora.getFullYear()) }
+        ); return;
+      }
+    }
+    const botonesHoras = [];
+    for (let i = 0; i < horas.length; i += 3) {
+      botonesHoras.push(horas.slice(i, i + 3).map(h => {
+        if (pasadas.has(h))  return { text: `🕐 ${h}`, callback_data: 'hora_pasada' };
+        if (ocupadas.has(h)) return { text: `🔴 ${h}`, callback_data: `espera_${fecha}_${h}_${profId}` };
+        return { text: `🟢 ${h}`, callback_data: `hora_${fecha}_${h}` };
+      }));
+    }
+    botonesHoras.push([{ text: '◀️ Volver al calendario', callback_data: 'volver_profesional' }]);
+    estadoUsuario[chatId].fecha = fecha;
+    estadoUsuario[chatId].paso  = 'elegir_hora';
+    const prof    = estadoUsuario[chatId].profesional;
+    const leyenda = fecha === hoyStr
+      ? `🟢 Disponible  ·  🔴 Lista de espera  ·  🕐 Sin tiempo (${MIN_ANTICIPACION_H}h mín.)`
+      : `🟢 Disponible  ·  🔴 Ocupado (toca para lista de espera)`;
+    bot.editMessageText(
+      `📅 *${fecha}*  ${prof ? `·  ${prof.emoji} ${prof.nombre}` : ''}\n\n${leyenda}\n\n_Elige la hora_ ⏰`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesHoras } }
+    ); return;
+  }
+
+  // ══ Lista de espera ═══════════════════════════════════════
+  if (data.startsWith('espera_')) {
+    const partes    = data.split('_');
+    const fechaEsp  = partes[1]; const horaEsp = partes[2]; const profIdEsp = partes[3];
+    const e         = estadoUsuario[chatId];
+    const prof      = sede.profesionales.find(p => String(p.id) === String(profIdEsp));
+    estadoUsuario[chatId] = { ...e, esperaFecha: fechaEsp, esperaHora: horaEsp, esperaProfId: profIdEsp };
+    bot.editMessageText(
+      `┌──────────────────────┐\n│ ⏳ *LISTA DE ESPERA*\n├──────────────────────┤\n` +
+      `│ ${e?.servicio?.emoji || '💅'} *${e?.servicio?.nombre || 'Servicio'}*\n` +
+      `│ ${prof ? `${prof.emoji} ${prof.nombre}  ·  ${prof.rol}` : ''}\n` +
+      `│ 📅 ${fechaEsp}  ·  ⏰ ${horaEsp}\n│ 📍 ${sede.nombre}\n` +
+      `├──────────────────────┤\n│ ⏱ Tendrás *30 min* para confirmar\n└──────────────────────┘\n\n_¿Confirmas?_ 👇`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: [[
+          { text: '✅ Confirmar espera',    callback_data: 'confirmar_espera'     },
+          { text: '✏️ Editar datos',        callback_data: 'editar_espera'        },
+          { text: '❌ Cancelar',            callback_data: 'volver_profesional'   }
+        ]]} }
+    ); return;
+  }
+
+  if (data === 'editar_espera') {
+    estadoUsuario[chatId].paso = 'pedir_nombre_espera';
+    bot.sendMessage(chatId, `✏️ *Actualiza tus datos*\n\n👤 ¿Cuál es tu *nombre completo*? 💕`, { parse_mode: 'Markdown' }); return;
+  }
+
+  if (data === 'confirmar_espera') {
+    const e = estadoUsuario[chatId];
+    if (e?.nombre && e?.telefono) {
+      estadoUsuario[chatId].paso = 'confirmar_resumen_espera';
+      const prof = sede.profesionales.find(p => String(p.id) === String(e.esperaProfId));
+      bot.sendMessage(chatId,
+        `┌──────────────────────┐\n│ ⏳ *CONFIRMANDO ESPERA*\n├──────────────────────┤\n` +
+        `│ 👤 *${e.nombre}*\n│ 📱 ${e.telefono}\n│ ${e.servicio?.emoji} ${e.servicio?.nombre}\n` +
+        `│ ${prof ? `${prof.emoji} ${prof.nombre}` : ''}\n│ 📅 ${e.esperaFecha}  ·  ⏰ ${e.esperaHora}\n└──────────────────────┘\n\n¿Confirmas? 💕`,
+        { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[
+          { text: '✅ Sí, apuntarme', callback_data: 'guardar_espera' },
+          { text: '✏️ Cambiar datos', callback_data: 'editar_espera'  }
+        ]]} }
+      );
+    } else {
+      estadoUsuario[chatId].paso = 'pedir_nombre_espera';
+      bot.sendMessage(chatId, `👤 ¿Cuál es tu *nombre completo*? 💕`, { parse_mode: 'Markdown' });
+    }
+    return;
+  }
+
+  if (data === 'guardar_espera') {
+    const e    = estadoUsuario[chatId];
+    const prof = sede.profesionales.find(p => String(p.id) === String(e.esperaProfId));
+    if (!e?.nombre || !e?.telefono || !e?.esperaFecha) { bot.sendMessage(chatId, `⚠️ Faltan datos 💕`, menuPrincipal); return; }
+    try {
+      await agregarEspera(sede.spreadsheetId, SHEET_ESPERA(sede), {
+        chatId, nombre: e.nombre,
+        servicio: `${e.servicio?.emoji || ''} ${e.servicio?.nombre || ''}`.trim(),
+        profesionalId: e.esperaProfId || '', fecha: e.esperaFecha, hora: e.esperaHora
+      });
+      estadoUsuario[chatId] = { sedeId: sede.id };
+      bot.sendMessage(chatId,
+        `┌──────────────────────┐\n│ ✅ *¡ANOTADA EN LISTA DE ESPERA!*\n├──────────────────────┤\n` +
+        `│ 👤 *${e.nombre}*\n│ ${e.servicio?.emoji} ${e.servicio?.nombre}\n` +
+        `│ ${prof ? `${prof.emoji} ${prof.nombre}` : ''}\n│ 📅 ${e.esperaFecha}  ·  ⏰ ${e.esperaHora}\n│ 📍 ${sede.nombre}\n` +
+        `└──────────────────────┘\n\n_Te avisaremos al instante_ 🌸`,
+        { parse_mode: 'Markdown', ...menuPrincipal }
+      );
+      notificarAdmin(sede, `⏳ *Nueva espera — ${sede.nombre}*\n👤 ${e.nombre}  📱 ${e.telefono}\n${e.servicio?.emoji} ${e.servicio?.nombre}\n📅 ${e.esperaFecha}  ·  ⏰ ${e.esperaHora}`);
+    } catch(err) { bot.sendMessage(chatId, `⚠️ Error al anotar. Intenta de nuevo 💕`, menuPrincipal); }
+    return;
+  }
+
+  if (data === 'hora_pasada') {
+    bot.answerCallbackQuery(query.id, { text: `⏰ Se necesitan al menos ${MIN_ANTICIPACION_H}h de anticipación.`, show_alert: true }); return;
+  }
+
+  if (data.startsWith('hora_')) {
+    const partes = data.split('_');
+    estadoUsuario[chatId].hora = partes.slice(2).join('_');
+    estadoUsuario[chatId].paso = 'pedir_nombre';
+    bot.editMessageText(
+      `✅ *${estadoUsuario[chatId].fecha} a las ${estadoUsuario[chatId].hora}*\n\n👤 ¿Cuál es tu *nombre completo*?\n_Escríbelo aquí_ 💕`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown' }
+    ); return;
+  }
+
+  // ══ Confirmar cita ════════════════════════════════════════
+  // ✅ CAMBIO v3.2: Se eliminó notificarAdmin("Nueva cita") — evita doble mensaje al admin
+  if (data === 'confirmar_cita') {
+    const e = estadoUsuario[chatId];
+    if (!e?.nombre || !e?.telefono) return;
+    const nuevaCita = {
+      id:            uuidv4(),
+      chatId,
+      nombre:        e.nombre,
+      telefono:      e.telefono,
+      servicio:      `${e.servicio.emoji} ${e.servicio.nombre}`,
+      fecha:         e.fecha,
+      hora:          e.hora,
+      profesionalId: e.profesional?.id || ''
+    };
+    try { await agregarCita(sede.spreadsheetId, SHEET_CITAS(sede), nuevaCita); }
+    catch (err) {
+      bot.sendMessage(chatId, `⚠️ *Hubo un problema al guardar tu cita.*\nContacta: 📱 ${sede.telefono} 💕`, { parse_mode: 'Markdown', ...menuPrincipal });
+      notificarAdmin(sede, `🚨 *ERROR cita — ${sede.nombre}*\n${err.message}`);
+      return;
+    }
+    const puntosGanados = e.servicio.puntos || calcularPuntosServicio(`${e.servicio.emoji} ${e.servicio.nombre}`);
+    await guardarPerfil(sede.spreadsheetId, SHEET_PERFILES(sede), {
+      chatId,
+      nombre:            e.nombre,
+      telefono:          e.telefono,
+      ultimoServicio:    `${e.servicio.emoji} ${e.servicio.nombre}`,
+      incrementarVisita: true,
+      puntos:            puntosGanados
+    });
+    const puntosTotal = await sumarPuntos(sede.spreadsheetId, SHEET_PERFILES(sede), e.nombre, chatId, 0);
+    estadoUsuario[chatId] = { sedeId: sede.id };
+    // Solo envía un mensaje: la card de confirmación al cliente
+    bot.sendMessage(chatId, cardConfirmada(nuevaCita, e.servicio, e.profesional, sede, puntosTotal), { parse_mode: 'Markdown', ...menuPrincipal });
+    // ❌ notificarAdmin("Nueva cita") eliminado — sin doble mensaje
+    return;
+  }
+
+  if (data === 'editar_cita') {
+    const sedeId = estadoUsuario[chatId]?.sedeId;
+    estadoUsuario[chatId] = { sedeId, paso: 'elegir_servicio' };
+    bot.sendMessage(chatId, `🌸 *¿Qué servicio deseas?*\n\n_Empieza de nuevo_ ✨`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: construirBotonesServicios() } }); return;
+  }
+
+  // ══ Cancelar cita ═════════════════════════════════════════
+  if (data.startsWith('cancelar_')) {
+    const fila = parseInt(data.split('_')[1]);
+    await actualizarCita(sede.spreadsheetId, SHEET_CITAS(sede), fila, 'H', 'cancelada');
+    const espera        = await leerEspera(sede.spreadsheetId, SHEET_ESPERA(sede));
+    const citas         = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+    const citaCancelada = citas[fila - 2];
+    if (citaCancelada) {
+      const enEspera = espera.map((w, i) => ({ ...w, filaEsp: i + 2 }))
+        .filter(w => w[5] === citaCancelada[5] && w[6] === citaCancelada[6] && w[7] === 'espera');
+      const prof = sede.profesionales.find(p => String(p.id) === String(citaCancelada[9]));
+      for (const w of enEspera) {
+        const ahora = new Date().toISOString();
+        await actualizarEspera(sede.spreadsheetId, SHEET_ESPERA(sede), w.filaEsp, 'notificada', ahora);
+        if (!estadoUsuario[w[1]]) estadoUsuario[w[1]] = {};
+        estadoUsuario[w[1]].esperandoCitaFila = w.filaEsp;
+        estadoUsuario[w[1]].esperandoCita = { servicio: citaCancelada[4], fecha: citaCancelada[5], hora: citaCancelada[6], profId: citaCancelada[9], sedeId: sede.id };
+        bot.sendMessage(String(w[1]),
+          `┌──────────────────────┐\n│ 🎉 *¡SE LIBERÓ TU HORARIO!*\n├──────────────────────┤\n` +
+          `│ ${citaCancelada[4]}\n│ ${prof ? `${prof.emoji} ${prof.nombre}  ·  ${prof.rol}` : ''}\n` +
+          `│ 📅 ${citaCancelada[5]}  ·  ⏰ ${citaCancelada[6]}\n│ 📍 ${sede.nombre}\n` +
+          `├──────────────────────┤\n│ ⏱ Tienes *30 minutos* para confirmar\n└──────────────────────┘`,
+          { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[
+            { text: '✅ ¡Quiero ese lugar!', callback_data: `tomar_espera_${w.filaEsp}` },
+            { text: '❌ No gracias',          callback_data: 'declinar_espera' }
+          ]]} }
+        ).catch(() => {});
+        setTimeout(async () => {
+          try {
+            const esperaActual = await leerEspera(sede.spreadsheetId, SHEET_ESPERA(sede));
+            const entradaAct   = esperaActual[w.filaEsp - 2];
+            if (entradaAct && entradaAct[7] === 'notificada') {
+              await actualizarEspera(sede.spreadsheetId, SHEET_ESPERA(sede), w.filaEsp, 'vencida');
+              bot.sendMessage(String(w[1]), `⏰ *Lo sentimos, el tiempo venció* 😔\n\n🌸 Revisa el calendario 💕`, { parse_mode: 'Markdown', ...menuPrincipal }).catch(() => {});
+            }
+          } catch(e) { console.error('❌ Timer:', e.message); }
+        }, 30 * 60 * 1000);
+      }
+    }
+    bot.sendMessage(chatId, `✅ *Cita cancelada* 💕\n\nPuedes reagendar desde *📋 Mis Citas* 🌸`, { parse_mode: 'Markdown', ...menuPrincipal });
+    notificarAdmin(sede, `⚠️ *Cita cancelada — ${sede.nombre}*\n_Fila ${fila}_`);
+    return;
+  }
+
+  // ══ Tomar espera ══════════════════════════════════════════
+  if (data.startsWith('tomar_espera_')) {
+    const filaEsp  = parseInt(data.split('_')[2]);
+    const e        = estadoUsuario[chatId];
+    const citaInfo = e?.esperandoCita;
+    if (!citaInfo) { bot.sendMessage(chatId, `⚠️ No encontramos tu solicitud. Intenta de nuevo 💕`, menuPrincipal); return; }
+    const sedeCita = SEDES.find(s => s.id === citaInfo.sedeId) || sede;
+    const profCita = sedeCita.profesionales.find(p => String(p.id) === String(citaInfo.profId));
+    const esperaActual = await leerEspera(sedeCita.spreadsheetId, SHEET_ESPERA(sedeCita));
+    const entradaEsp   = esperaActual[filaEsp - 2];
+    if (!entradaEsp || entradaEsp[7] !== 'notificada') {
+      bot.sendMessage(chatId, `⏰ *Lo sentimos, el tiempo ya venció* 😔\n\n🌸 Agenda en otro horario 💕`, { parse_mode: 'Markdown', ...menuPrincipal }); return;
+    }
+    await actualizarEspera(sedeCita.spreadsheetId, SHEET_ESPERA(sedeCita), filaEsp, 'confirmada');
+    const nuevaCita = {
+      id:            uuidv4(),
+      chatId,
+      nombre:        e.nombre   || entradaEsp[2] || 'Clienta',
+      telefono:      e.telefono || '',
+      servicio:      citaInfo.servicio,
+      fecha:         citaInfo.fecha,
+      hora:          citaInfo.hora,
+      profesionalId: citaInfo.profId || ''
+    };
+    try { await agregarCita(sedeCita.spreadsheetId, SHEET_CITAS(sedeCita), nuevaCita); }
+    catch(err) { bot.sendMessage(chatId, `⚠️ Error. Contacta: 📱 ${sedeCita.telefono} 💕`, menuPrincipal); return; }
+    const srvObj   = SERVICIOS.find(s => `${s.emoji} ${s.nombre}` === citaInfo.servicio);
+    const comboObj = COMBOS.find(co => `${co.emoji} ${co.nombre}` === citaInfo.servicio);
+    const puntosG  = srvObj ? srvObj.puntos : comboObj ? comboObj.puntos : 5;
+    await guardarPerfil(sedeCita.spreadsheetId, SHEET_PERFILES(sedeCita), {
+      chatId, nombre: nuevaCita.nombre, telefono: nuevaCita.telefono,
+      ultimoServicio: citaInfo.servicio, incrementarVisita: true, puntos: puntosG
+    });
+    const puntosTotal = await sumarPuntos(sedeCita.spreadsheetId, SHEET_PERFILES(sedeCita), nuevaCita.nombre, chatId, 0);
+    delete estadoUsuario[chatId].esperandoCita;
+    delete estadoUsuario[chatId].esperandoCitaFila;
+    estadoUsuario[chatId].sedeId = sedeCita.id;
+    const mapUrl = `https://maps.google.com/?q=${sedeCita.lat},${sedeCita.lng}`;
+    bot.sendMessage(chatId,
+      `┌──────────────────────┐\n│ 🎉 *¡CITA AGENDADA!* 🌸\n├──────────────────────┤\n` +
+      `│ ${citaInfo.servicio}\n│ ${profCita ? `${profCita.emoji} ${profCita.nombre}  ·  ${profCita.rol}` : ''}\n` +
+      `│ 📅 ${citaInfo.fecha}  ·  ⏰ ${citaInfo.hora}\n│ 📍 [${sedeCita.nombre}](${mapUrl})\n` +
+      `│ 🆔 \`${nuevaCita.id.slice(0,8).toUpperCase()}\`\n` +
+      (puntosTotal ? `│ ⭐ Puntos: *${puntosTotal}*\n` : '') +
+      `└──────────────────────┘\n\n⏰ _Te recordaremos 24h y 1h antes_ 💕`,
+      { parse_mode: 'Markdown', ...menuPrincipal }
+    );
+    notificarAdmin(sedeCita, `🔔 *Cita desde espera — ${sedeCita.nombre}*\n👤 ${nuevaCita.nombre}  📱 ${nuevaCita.telefono}\n${citaInfo.servicio}\n📅 ${citaInfo.fecha}  ·  ⏰ ${citaInfo.hora}`);
+    return;
+  }
+
+  if (data === 'declinar_espera') {
+    const e = estadoUsuario[chatId];
+    if (e?.esperandoCitaFila && e?.esperandoCita) {
+      const sedeCita = SEDES.find(s => s.id === e.esperandoCita.sedeId) || sede;
+      await actualizarEspera(sedeCita.spreadsheetId, SHEET_ESPERA(sedeCita), e.esperandoCitaFila, 'rechazada').catch(() => {});
+      delete estadoUsuario[chatId].esperandoCita;
+      delete estadoUsuario[chatId].esperandoCitaFila;
+    }
+    bot.sendMessage(chatId, `Sin problema 💕\n\n🌸 Agenda en otro horario cuando quieras 🌺`, menuPrincipal); return;
+  }
+
+  // ══ Reagendar ═════════════════════════════════════════════
+  if (data.startsWith('reagendar_')) {
+    const fila  = parseInt(data.split('_')[1]);
+    const citas = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+    const cita  = citas[fila - 2];
+    if (!cita) return;
+    const servicio = SERVICIOS.find(s => `${s.emoji} ${s.nombre}` === cita[4]);
+    const prof     = sede.profesionales.find(p => String(p.id) === String(cita[9]));
+    estadoUsuario[chatId] = {
+      sedeId: sede.id, paso: 'elegir_profesional',
+      servicio:        servicio || { emoji: '💅', nombre: cita[4], precio: 0, duracion: 30, puntos: 0 },
+      profesional:     prof,
+      reagendandoFila: fila,
+      nombre:          cita[2],
+      telefono:        cita[3]
+    };
+    await actualizarCita(sede.spreadsheetId, SHEET_CITAS(sede), fila, 'H', 'reagendando');
+    const hoy = new Date();
+    bot.sendMessage(chatId,
+      `🔄 *Reagendando:* ${cita[4]}\n${prof ? `${prof.emoji} ${prof.nombre}\n` : ''}📅 Antes: ${cita[5]} ${cita[6]}\n\n_Elige la nueva fecha:_ 💕`,
+      { parse_mode: 'Markdown', ...generarCalendario(hoy.getMonth(), hoy.getFullYear()) }
+    ); return;
+  }
+
+  // ══ Reseñas ═══════════════════════════════════════════════
+  if (data.startsWith('reseña_')) {
+    const estrellas = parseInt(data.split('_')[1]);
+    estadoUsuario[chatId].reseñaEstrellas = estrellas;
+    estadoUsuario[chatId].paso            = 'pedir_comentario';
+    const emojis = ['', '😞', '😐', '🙂', '😊', '🤩'];
+    bot.editMessageText(
+      `${emojis[estrellas]} *${'⭐'.repeat(estrellas)}*\n\n¿Quieres dejar un comentario?\n_Escríbelo o toca "Omitir"_ 💕`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: [[{ text: '➡️ Omitir', callback_data: 'omitir_comentario' }]] } }
+    ); return;
+  }
+
+  if (data === 'omitir_comentario') {
+    const e = estadoUsuario[chatId];
+    await guardarReseña(sede.spreadsheetId, SHEET_RESEÑAS(sede), {
+      chatId, nombre: e.nombre || '', servicio: e.ultimoServicio || '',
+      profesional: e.ultimoProf || '', estrellas: e.reseñaEstrellas || 5, comentario: ''
+    });
+    estadoUsuario[chatId].paso = null;
+    bot.editMessageText(`🌸 *¡Gracias por tu reseña!* Tu opinión nos ayuda a mejorar 💕`, { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown' }); return;
+  }
+
+  if (data === 'omitir_cumpleanos') {
+    estadoUsuario[chatId].paso = 'confirmar_resumen';
+    bot.editMessageText(cardResumen(estadoUsuario[chatId], sede),
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: [[
+          { text: '✅ Confirmar cita', callback_data: 'confirmar_cita' },
+          { text: '✏️ Editar',         callback_data: 'editar_cita'    }
+        ]]} }
+    ); return;
+  }
+
+  if (data === 'contacto_menu') {
+    bot.editMessageText(`🌸 *¡Hasta pronto!* Usa el menú 💕`, { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown' });
+    bot.sendMessage(chatId, `¿En qué más te puedo ayudar? 💕`, menuPrincipal); return;
+  }
+
+  if (data.startsWith('contacto_sede_')) {
+    const sedeContacto = SEDES.find(s => s.id === parseInt(data.split('_')[2]));
+    if (!sedeContacto) return;
+    const mapUrl = `https://maps.google.com/?q=${sedeContacto.lat},${sedeContacto.lng}`;
+    const waUrl  = `https://wa.me/${sedeContacto.telefono.replace(/\D/g,'')}`;
+    bot.editMessageText(
+      `┌──────────────────────┐\n│ ${sedeContacto.emoji}  *${sedeContacto.nombre}*\n├──────────────────────┤\n` +
+      `│ 📱 ${sedeContacto.telefono}\n│ 🕐 ${sedeContacto.horario}\n│ 🚫 Domingos: Cerrado\n│ 🏠 [Ver en Maps](${mapUrl})\n└──────────────────────┘`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', disable_web_page_preview: true,
+        reply_markup: { inline_keyboard: [
+          [{ text: `💬 WhatsApp`, url: waUrl }],
+          [{ text: '📍 Ver en mapa', url: mapUrl }],
+          [{ text: '◀️ Ver otra sede', callback_data: 'contacto_volver' }, { text: '🏠 Menú', callback_data: 'contacto_menu' }]
+        ]} }
+    ); return;
+  }
+
+  if (data === 'contacto_volver') {
+    const botonesSedes = SEDES.map(s => [{ text: `${s.emoji} ${s.nombre}`, callback_data: `contacto_sede_${s.id}` }]);
+    botonesSedes.push([{ text: '🏠 Menú', callback_data: 'contacto_menu' }]);
+    bot.editMessageText(`📞 *Contacto Amate Spa*\n\n🌸 ¿De cuál sede? 💕`,
+      { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: { inline_keyboard: botonesSedes } }
+    ); return;
+  }
+
+  if (data === 'audio_confirmar') { estadoUsuario[chatId].paso = 'pedir_nombre'; bot.sendMessage(chatId, `👤 ¿Cuál es tu *nombre completo*? 💕`, { parse_mode: 'Markdown' }); return; }
+  if (data === 'audio_cancelar')  { estadoUsuario[chatId] = { sedeId: sede.id }; bot.sendMessage(chatId, '❌ Cancelado. Usa el menú 📅', menuPrincipal); return; }
+});
+
+// ═══════════════════════════════════════════════════════════
+// MENSAJES DE TEXTO
+// ═══════════════════════════════════════════════════════════
+const mensajeProfesionales = (servicio) =>
+  `${servicio.emoji} *${servicio.nombre}*\n───────────────────\n👇 *Elige tu profesional:*\n_⭐ Especialista en este servicio_ 💕`;
+
+const PALABRAS_CANCELAR = ['cancelar cita', 'cancelar mi cita', 'quiero cancelar'];
+
+bot.on('message', async (msg) => {
+  const chatId = msg.chat.id;
+  const texto  = msg.text;
+  const nombre = msg.from.first_name;
+  const estado = estadoUsuario[chatId];
+
+  if (!texto || texto.startsWith('/')) return;
+
+  const menuOpciones = ['📅 Agendar Cita','📋 Mis Citas','🎁 Combos & Paquetes','⭐ Mis Puntos','❓ Preguntas Frecuentes','📍 Ubicación','📞 Contacto','🔄 Cambiar Sede'];
+  if (menuOpciones.includes(texto)) return;
+
+  const tLow = texto.toLowerCase();
+
+  // Detección básica sin librería externa
+  if (!estado?.paso) {
+    if (PALABRAS_AGENDAR.some(p => tLow.includes(p))) {
+      const sede = getSede(chatId);
+      if (!sede) { mostrarSeleccionSede(chatId); return; }
+      estadoUsuario[chatId] = { sedeId: sede.id, paso: 'elegir_servicio' };
+      bot.sendMessage(chatId, `🌸 *¿Qué servicio deseas?*`, { parse_mode: 'Markdown', reply_markup: { inline_keyboard: construirBotonesServicios() } }); return;
+    }
+    if (PALABRAS_CANCELAR.some(p => tLow.includes(p))) {
+      bot.sendMessage(chatId, `❌ Para cancelar, ve a *📋 Mis Citas* 💕`, { parse_mode: 'Markdown', ...menuPrincipal }); return;
+    }
+  }
+
+  // ── Flujo de pasos ────────────────────────────────────────
+  if (estado?.paso === 'pedir_nombre' || estado?.paso === 'pedir_nombre_espera') {
+    if (texto.trim().length < 3) { bot.sendMessage(chatId, '⚠️ Por favor escribe tu nombre completo 💕'); return; }
+    estadoUsuario[chatId].nombre = texto.trim();
+    const siguientePaso = estado.paso === 'pedir_nombre_espera' ? 'pedir_telefono_espera' : 'pedir_telefono';
+    estadoUsuario[chatId].paso = siguientePaso;
+    bot.sendMessage(chatId, `📱 ¿Cuál es tu número de teléfono, ${texto.trim().split(' ')[0]}?\n_Ej: 300 123 4567_ 💕`, { parse_mode: 'Markdown' }); return;
+  }
+
+  if (estado?.paso === 'pedir_telefono_espera') {
+    if (!validarTelefono(texto)) { bot.sendMessage(chatId, '⚠️ Número inválido. Ej: 300 123 4567 💕'); return; }
+    estadoUsuario[chatId].telefono = texto.trim();
+    const e    = estadoUsuario[chatId];
+    const sede = getSede(chatId);
+    if (!sede) return;
+    const prof = sede.profesionales.find(p => String(p.id) === String(e.esperaProfId));
+    estadoUsuario[chatId].paso = 'confirmar_resumen_espera';
+    bot.sendMessage(chatId,
+      `┌──────────────────────┐\n│ ⏳ *RESUMEN LISTA DE ESPERA*\n├──────────────────────┤\n` +
+      `│ 👤 *${e.nombre}*\n│ 📱 ${texto.trim()}\n│ ${e.servicio?.emoji || '💅'} ${e.servicio?.nombre || ''}\n` +
+      `│ ${prof ? `${prof.emoji} ${prof.nombre}` : ''}\n│ 📅 ${e.esperaFecha}  ·  ⏰ ${e.esperaHora}\n│ 📍 ${sede.nombre}\n└──────────────────────┘\n\n¿Todo correcto? 👇`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[
+        { text: '✅ Confirmar',    callback_data: 'guardar_espera' },
+        { text: '✏️ Editar datos', callback_data: 'editar_espera'  }
+      ]]} }
+    ); return;
+  }
+
+  if (estado?.paso === 'pedir_telefono') {
+    if (!validarTelefono(texto)) { bot.sendMessage(chatId, '⚠️ Número inválido. Ej: 300 123 4567 💕'); return; }
+    estadoUsuario[chatId].telefono = texto.trim();
+    estadoUsuario[chatId].paso     = 'pedir_cumpleanos';
+    bot.sendMessage(chatId,
+      `🎂 ¿Cuál es tu fecha de cumpleaños?\n_Ej: 15/08  (día/mes)_\n\n_¡Te daremos un regalo especial!_ 🎁`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[{ text: '➡️ Omitir', callback_data: 'omitir_cumpleanos' }]] } }
+    ); return;
+  }
+
+  if (estado?.paso === 'pedir_cumpleanos') {
+    const sede = getSede(chatId);
+    if (sede) {
+      await guardarPerfil(sede.spreadsheetId, SHEET_PERFILES(sede), {
+        chatId, nombre: estado.nombre || '', telefono: estado.telefono || '', cumpleanos: texto.trim()
+      });
+    }
+    estadoUsuario[chatId].paso = 'confirmar_resumen';
+    bot.sendMessage(chatId, cardResumen(estadoUsuario[chatId], sede),
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[
+        { text: '✅ Confirmar cita', callback_data: 'confirmar_cita' },
+        { text: '✏️ Editar',         callback_data: 'editar_cita'    }
+      ]]} }
+    ); return;
+  }
+
+  if (estado?.paso === 'confirmar_resumen') return;
+
+  if (estado?.paso === 'pedir_comentario') {
+    const sede = getSede(chatId);
+    await guardarReseña(sede.spreadsheetId, SHEET_RESEÑAS(sede), {
+      chatId, nombre: estado.nombre || '', servicio: estado.ultimoServicio || '',
+      profesional: estado.ultimoProf || '', estrellas: estado.reseñaEstrellas || 5, comentario: texto.trim()
+    });
+    estadoUsuario[chatId].paso = null;
+    bot.sendMessage(chatId, `🌸 *¡Gracias por tu reseña!* 💕`, { parse_mode: 'Markdown', ...menuPrincipal }); return;
+  }
+
+   // ══ Flujo Domicilios Will ════════════════════════════════
+  if (estado?.negocio === 'domicilios') {
+
+    if (GRACIAS.some(g => tLow.includes(g))) {
+      bot.sendMessage(chatId,
+        `🛵 *¡En Domicilios Will estamos para servirte!* Vuelve pronto 💕`,
+        { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [
+          [{ text: '🛵 Hacer otro pedido', callback_data: 'hub_domicilios' }],
+          [{ text: '🏠 Menú comercios',    callback_data: 'volver_hub'     }]
+        ]}}
+      );
+      return;
+    }
+
+    if (GRACIAS.some(g => tLow.includes(g))) {
+      bot.sendMessage(chatId,
+        `🛵 *¡En Domicilios Will estamos para servirte!* Vuelve pronto 💕`,
+        { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [
+          [{ text: '🛵 Hacer otro pedido', callback_data: 'hub_domicilios' }],
+          [{ text: '🏠 Menú comercios',    callback_data: 'volver_hub'     }]
+        ]}}
+      );
+      return;
+    }
+
+    if (tLow === 'catálogo' || tLow === 'catalogo') {
+
+    if (estado?.paso === 'pedir_productos') {
+      await procesarTextoProductos(bot, chatId, texto, estadoUsuario, sheets, config);
+      return;
+    }
+
+    if (estado?.paso === 'pedir_nombre_dom') {
+      if (texto.trim().length < 3) {
+        bot.sendMessage(chatId, '⚠️ Por favor escribe tu nombre completo 💕');
+        return;
+      }
+      estadoUsuario[chatId].nombre = texto.trim();
+      estadoUsuario[chatId].paso   = 'pedir_telefono_dom';
+      bot.sendMessage(chatId,
+        `📱 ¿Cuál es tu número de teléfono?\n_Ej: 300 123 4567_ 💕`,
+        { parse_mode: 'Markdown' }
+      );
+      return;
+    }
+
+    if (estado?.paso === 'pedir_telefono_dom') {
+      if (!validarTelefono(texto)) {
+        bot.sendMessage(chatId, '⚠️ Número inválido. Ej: 300 123 4567 💕');
+        return;
+      }
+      estadoUsuario[chatId].telefono = texto.trim();
+      estadoUsuario[chatId].paso     = 'pedir_direccion_dom';
+      bot.sendMessage(chatId,
+        `📍 ¿Cuál es la *dirección de entrega*?\n_Ej: Cra 45 #12-30, Apto 301, Barrio El Centro_ 💕`,
+        { parse_mode: 'Markdown' }
+      );
+      return;
+    }
+
+    if (estado?.paso === 'pedir_direccion_dom') {
+      if (texto.trim().length < 5) {
+        bot.sendMessage(chatId, '⚠️ Por favor escribe la dirección completa 💕');
+        return;
+      }
+      estadoUsuario[chatId].direccion = texto.trim();
+      estadoUsuario[chatId].paso      = 'confirmar_pedido_dom';
+      mostrarResumenFinal(bot, chatId, estadoUsuario);
+      return;
+    }
+
+    // Si está en cualquier otro paso del domicilio, recordar al usuario
+    bot.sendMessage(chatId,
+      `💕 Usa los botones del menú o escribe "catálogo" para ver productos disponibles.`,
+      { parse_mode: 'Markdown' }
+    );
+    return;
+  }
+
+  // ── Respuestas generales ──────────────────────────────────
+  if (GRACIAS.some(g => tLow.includes(g))) {
+    bot.sendMessage(chatId, respuestasGracias[Math.floor(Math.random() * respuestasGracias.length)], menuPrincipal); return;
+  }
+  if (PALABRAS_AGENDAR.some(p => tLow.includes(p))) {
+    const sede = getSede(chatId);
+    if (!sede) { mostrarSeleccionSede(chatId); return; }
+    estadoUsuario[chatId] = { sedeId: sede.id, paso: 'elegir_servicio' };
+    bot.sendMessage(chatId, `🌸 *¿Qué servicio deseas en ${sede.nombre}?*`, { parse_mode: 'Markdown', reply_markup: { inline_keyboard: construirBotonesServicios() } }); return;
+  }
+  if (['hola','hi','buenas','buenos','hey','saludos'].some(s => tLow.includes(s))) {
+    const sede = getSede(chatId);
+    bot.sendMessage(chatId,
+      `🌸 *¡Hola ${nombre}!* ¿En qué te puedo ayudar? 💕\n\n` + (sede ? `Estás en *${sede.nombre}*` : 'Elige tu sede para comenzar 👇'),
+      { parse_mode: 'Markdown', ...menuPrincipal }
+    ); return;
+  }
+  bot.sendMessage(chatId, `💕 Hola ${nombre}, no entendí tu mensaje.\nEscribe *agendar* o usa el menú 🌸`, { parse_mode: 'Markdown', ...menuPrincipal });
+});
+
+// ═══════════════════════════════════════════════════════════
+// AUDIOS DE VOZ
+// ═══════════════════════════════════════════════════════════
+const interpretarAudio = (texto) => {
+  const t = texto.toLowerCase();
+  const servicioMap = [
+    { palabras: ['manicure','manos','uñas manos'], id: 1 },
+    { palabras: ['pedicure','pies','uñas pies'],   id: 2 },
+    { palabras: ['corte','cabello','pelo'],         id: 3 },
+    { palabras: ['tinte','color','tintura'],        id: 4 },
+    { palabras: ['cejas','depilacion','depilar'],   id: 5 },
+    { palabras: ['facial','cara','hidratante'],     id: 6 },
+    { palabras: ['masaje','relajante','espalda'],   id: 7 },
+    { palabras: ['maquillaje','makeup'],            id: 8 },
+  ];
+  let servicioDetectado = null;
+  for (const s of servicioMap) {
+    if (s.palabras.some(p => t.includes(p))) { servicioDetectado = SERVICIOS.find(sv => sv.id === s.id); break; }
+  }
+  if (!servicioDetectado) return null;
+  const hoy = new Date();
+  let fechaDetectada = null;
+  const diasSemana = { 'lunes':1,'martes':2,'miercoles':3,'miércoles':3,'jueves':4,'viernes':5,'sabado':6,'sábado':6 };
+  for (const [dia, num] of Object.entries(diasSemana)) {
+    if (t.includes(dia)) {
+      const f = new Date(hoy); f.setDate(hoy.getDate() + ((num - hoy.getDay() + 7) % 7 || 7));
+      fechaDetectada = `${String(f.getDate()).padStart(2,'0')}/${String(f.getMonth()+1).padStart(2,'0')}/${f.getFullYear()}`; break;
+    }
+  }
+  if (!fechaDetectada && t.includes('mañana')) { const m = new Date(hoy); m.setDate(hoy.getDate() + 1); fechaDetectada = `${String(m.getDate()).padStart(2,'0')}/${String(m.getMonth()+1).padStart(2,'0')}/${m.getFullYear()}`; }
+  else if (!fechaDetectada && t.includes('hoy')) { fechaDetectada = `${String(hoy.getDate()).padStart(2,'0')}/${String(hoy.getMonth()+1).padStart(2,'0')}/${hoy.getFullYear()}`; }
+  if (!fechaDetectada) return null;
+  const horasMap = { '9':'9:00 AM','10':'10:00 AM','11':'11:00 AM','12':'12:00 PM','2':'2:00 PM','3':'3:00 PM','4':'4:00 PM','5':'5:00 PM','6':'6:00 PM' };
+  let horaDetectada = null;
+  for (const [num, hora] of Object.entries(horasMap)) {
+    if (t.includes(`${num} am`)||t.includes(`${num}am`)||t.includes(`${num} pm`)||t.includes(`${num}pm`)||t.includes(`las ${num}`)||t.includes(`a las ${num}`)) { horaDetectada = hora; break; }
+  }
+  if (!horaDetectada) return null;
+  return { servicio: servicioDetectado, fecha: fechaDetectada, hora: horaDetectada };
+};
+
+bot.on('voice', async (msg) => {
+  const chatId = msg.chat.id;
+  const nombre = msg.from.first_name;
+  const sede   = getSede(chatId);
+  if (!sede) { mostrarSeleccionSede(chatId); return; }
+  try {
+    const procesando = await bot.sendMessage(chatId, `🎵 Escuchando, ${nombre}... ⏳`);
+    const fileId   = msg.voice.file_id;
+    const fileInfo = await bot.getFile(fileId);
+    const fileUrl  = `https://api.telegram.org/file/bot${config.TOKEN}/${fileInfo.file_path}`;
+    if (!fs.existsSync('./temp')) fs.mkdirSync('./temp');
+    const oggPath = `./temp/${fileId}.ogg`; const mp3Path = `./temp/${fileId}.mp3`;
+    const response = await axios({ url: fileUrl, responseType: 'stream' });
+    const writer   = fs.createWriteStream(oggPath);
+    response.data.pipe(writer);
+    await new Promise((res, rej) => { writer.on('finish', res); writer.on('error', rej); });
+    await execPromise(`ffmpeg -i ${oggPath} ${mp3Path} -y`);
+    await execPromise(`whisper ${mp3Path} --language Spanish --model tiny --output_format txt --output_dir ./temp`);
+    const txtPath = `./temp/${path.basename(mp3Path, '.mp3')}.txt`;
+    let transcripcion = '';
+    if (fs.existsSync(txtPath)) transcripcion = fs.readFileSync(txtPath, 'utf-8').trim();
+    [oggPath, mp3Path, txtPath].forEach(f => { try { fs.unlinkSync(f); } catch(e) {} });
+    if (!transcripcion) { bot.editMessageText('❌ No pude entender el audio. ¿Puedes escribirlo?', { chat_id: chatId, message_id: procesando.message_id }); return; }
+    await bot.editMessageText(`🎙️ *Entendí:* _"${transcripcion}"_\n\n⏳ Analizando...`, { chat_id: chatId, message_id: procesando.message_id, parse_mode: 'Markdown' });
+    const tLow2 = transcripcion.toLowerCase();
+    if (GRACIAS.some(g => tLow2.includes(g))) { bot.sendMessage(chatId, respuestasGracias[Math.floor(Math.random() * respuestasGracias.length)], menuPrincipal); return; }
+    const citaDetectada = interpretarAudio(transcripcion);
+    if (!citaDetectada) {
+      if (PALABRAS_AGENDAR.some(p => tLow2.includes(p))) {
+        estadoUsuario[chatId] = { sedeId: sede.id, paso: 'elegir_servicio' };
+        bot.sendMessage(chatId, `🌸 *¿Qué servicio deseas?*`, { parse_mode: 'Markdown', reply_markup: { inline_keyboard: construirBotonesServicios() } });
+      } else {
+        bot.sendMessage(chatId, `🎙️ No pude interpretar el audio.\n\nIntenta: _"Quiero una manicure el sábado a las 11am"_ 💕`, { parse_mode: 'Markdown' });
+      }
+      return;
+    }
+    estadoUsuario[chatId] = { sedeId: sede.id, paso: 'confirmar_audio', ...citaDetectada };
+    bot.sendMessage(chatId,
+      `┌──────────────────────┐\n│  ✨ *CITA DETECTADA*\n├──────────────────────┤\n` +
+      `│ ${citaDetectada.servicio.emoji} *${citaDetectada.servicio.nombre}*\n│ 📅 ${citaDetectada.fecha}  ·  ⏰ ${citaDetectada.hora}\n` +
+      `│ 💰 $${citaDetectada.servicio.precio.toLocaleString()} COP\n│ 📍 ${sede.nombre}\n└──────────────────────┘\n\n¿Confirmamos? 💕`,
+      { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[
+        { text: '✅ Sí, continuar', callback_data: 'audio_confirmar' },
+        { text: '❌ Cancelar',      callback_data: 'audio_cancelar'  }
+      ]]} }
+    );
+  } catch (error) { console.error('Error audio:', error.message); bot.sendMessage(chatId, '❌ Error procesando el audio. ¿Puedes escribirlo? 💕'); }
+});
+
+// ═══════════════════════════════════════════════════════════
+// CRON — Recordatorios y agenda diaria
+// ═══════════════════════════════════════════════════════════
+cron.schedule('*/5 * * * *', async () => {
+  const ahora = new Date();
+  for (const sede of SEDES) {
+    try {
+      const citas = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+      for (let i = 0; i < citas.length; i++) {
+        const c = citas[i];
+        if (c[7] !== 'confirmada') continue;
+        let fechaCita;
+        try { fechaCita = parsearFechaCita(c[5], c[6]); } catch(e) { continue; }
+        const difMin = (fechaCita - ahora) / 60000;
+        const prof   = sede.profesionales.find(p => String(p.id) === String(c[9]));
+
+        if (c[10] !== 'Si' && difMin > 23*60 - 5 && difMin <= 24*60 + 5) {
+          await bot.sendMessage(c[1],
+            `🌸 *¡Mañana es tu cita!* 💕\n\nHola *${c[2]}*! 👋\n\n${c[4]}\n` +
+            `${prof ? `${prof.emoji} Con: *${prof.nombre}*\n` : ''}📅 ${c[5]}  ·  ⏰ ${c[6]}\n📍 ${sede.nombre}\n\n_Cancelar desde *📋 Mis Citas*_`,
+            { parse_mode: 'Markdown' }
+          ).catch(() => {});
+          await actualizarCita(sede.spreadsheetId, SHEET_CITAS(sede), i + 2, 'K', 'Si');
+        }
+
+        if (c[8] !== 'Si' && difMin > 55 && difMin <= 65) {
+          await bot.sendMessage(c[1],
+            `⏰ *¡Tu cita es en 1 hora!* 🌸\n\nHola *${c[2]}*! 👋\n\n${c[4]}\n` +
+            `${prof ? `${prof.emoji} Con: *${prof.nombre}*\n` : ''}📅 ${c[5]}  ·  ⏰ ${c[6]}\n` +
+            `[📍 ${sede.direccion}](https://maps.google.com/?q=${sede.lat},${sede.lng})\n\n_¡Te esperamos!_ 💕`,
+            { parse_mode: 'Markdown' }
+          ).catch(() => {});
+          await actualizarCita(sede.spreadsheetId, SHEET_CITAS(sede), i + 2, 'I', 'Si');
+        }
+
+        if (c[11] !== 'Si' && difMin < -24*60 && difMin > -25*60) {
+          await bot.sendMessage(c[1],
+            `🌸 *¡Gracias por visitarnos!*\n\nHola *${c[2]}*! Esperamos que hayas disfrutado tu ${c[4]} 💅\n\n⭐ *¿Cómo te pareció el servicio?*`,
+            { parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[
+              { text: '⭐',         callback_data: 'reseña_1' },
+              { text: '⭐⭐',       callback_data: 'reseña_2' },
+              { text: '⭐⭐⭐',     callback_data: 'reseña_3' },
+              { text: '⭐⭐⭐⭐',   callback_data: 'reseña_4' },
+              { text: '⭐⭐⭐⭐⭐', callback_data: 'reseña_5' },
+            ]]} }
+          ).catch(() => {});
+          if (!estadoUsuario[c[1]]) estadoUsuario[c[1]] = { sedeId: sede.id };
+          estadoUsuario[c[1]].ultimoServicio = c[4];
+          estadoUsuario[c[1]].ultimoProf     = prof ? `${prof.emoji} ${prof.nombre}` : '';
+          estadoUsuario[c[1]].nombre         = c[2];
+          await actualizarCita(sede.spreadsheetId, SHEET_CITAS(sede), i + 2, 'L', 'Si');
+        }
+      }
+    } catch (e) { console.error(`❌ Cron ${sede.nombre}:`, e.message); }
+  }
+});
+
+cron.schedule('0 8 * * 1-6', async () => {
+  const hoy = fechaHoyStr();
+  for (const sede of SEDES) {
+    if (!sede.adminChatId) continue;
+    try {
+      const citas = await leerCitas(sede.spreadsheetId, SHEET_CITAS(sede));
+      const hoy_c = citas.filter(c => c[5] === hoy && c[7] === 'confirmada')
+        .sort((a,b) => { try { return parsearFechaCita(a[5],a[6]) - parsearFechaCita(b[5],b[6]); } catch(e) { return 0; } });
+      const ingresos = hoy_c.reduce((acc, c) => acc + getPrecioServicio(c[4]), 0);
+      if (hoy_c.length === 0) {
+        bot.sendMessage(String(sede.adminChatId), `📅 *Agenda ${hoy} — ${sede.nombre}*\n\n_Sin citas programadas hoy_ 🌸`, { parse_mode: 'Markdown' }).catch(() => {});
+        continue;
+      }
+      let texto = `📅 *Agenda ${hoy} — ${sede.nombre}*\n───────────────────\n📊 *${hoy_c.length} citas  ·  💰 ~$${ingresos.toLocaleString()}*\n───────────────────\n`;
+      hoy_c.forEach((c, idx) => {
+        const prof = sede.profesionales.find(p => String(p.id) === String(c[9]));
+        texto += `\n*${idx+1}.* ⏰ ${c[6]}\n👤 ${c[2]}  📱 ${c[3]}\n${c[4]}\n${prof ? `${prof.emoji} ${prof.nombre}\n` : ''}`;
+      });
+      bot.sendMessage(String(sede.adminChatId), texto, { parse_mode: 'Markdown' }).catch(() => {});
+    } catch (e) { console.error(`❌ Agenda ${sede.nombre}:`, e.message); }
+  }
+});
+
+cron.schedule('0 10 * * *', async () => {
+  const hoy  = new Date();
+  const diaM = `${String(hoy.getDate()).padStart(2,'0')}/${String(hoy.getMonth()+1).padStart(2,'0')}`;
+  for (const sede of SEDES) {
+    try {
+      const res = await sheets.spreadsheets.values.get({ spreadsheetId: sede.spreadsheetId, range: `${SHEET_PERFILES(sede)}!A2:G` }).catch(() => null);
+      if (!res) continue;
+      const perfiles = res.data.values || [];
+      for (const p of perfiles) {
+        const cumple = p[2] || '';
+        if (cumple.startsWith(diaM) && p[6]) {
+          bot.sendMessage(String(p[6]),
+            `🎂 *¡Feliz Cumpleaños, ${p[0] || 'hermosa'}!* 🎉\n\n🌸 En Amate Spa te regalamos un *20% de descuento* en tu próxima cita 💕\n\nVálido solo hoy — menciona tu cumpleaños al llegar 🎁\n\n_¡Que lo disfrutes!_ 🌺`,
+            { parse_mode: 'Markdown', ...menuPrincipal }
+          ).catch(() => {});
+        }
+      }
+    } catch (e) { console.error(`❌ Cumpleaños ${sede.nombre}:`, e.message); }
+  }
+});

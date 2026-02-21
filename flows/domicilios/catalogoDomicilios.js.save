@@ -1,0 +1,50 @@
+const CATALOGO = [
+  { id:1,  nombre:'ACEITE',          marca:'OLIVA',     presentacion:'250ML',   precio:15000, keywords:['aceite','aceite oliva','oliva'] },
+  { id:2,  nombre:'ARROZ 5 LIBRA',   marca:'CARIBE',    presentacion:'5 LIBRA', precio:25000, keywords:['arroz','arroz caribe','caribe'] },
+  { id:3,  nombre:'FRIJOL',          marca:'BOLO',      presentacion:'1 LIBRA', precio:8000,  keywords:['frijol','bolo'] },
+  { id:4,  nombre:'LECHE',           marca:'ALQUERIA',  presentacion:'1L',      precio:4500,  keywords:['leche','alqueria'] },
+  { id:5,  nombre:'LECHE',           marca:'COLANTA',   presentacion:'1L',      precio:4200,  keywords:['leche colanta','colanta'] },
+  { id:6,  nombre:'POLLO',           marca:'CAMPOLLO',  presentacion:'1KG',     precio:18000, keywords:['pollo','pechuga'] },
+  { id:7,  nombre:'CARNE MOLIDA',    marca:'RES',       presentacion:'500GR',   precio:15000, keywords:['carne','carne molida','molida'] },
+  { id:8,  nombre:'JABON',           marca:'ARIEL',     presentacion:'1KG',     precio:14000, keywords:['jabon','ariel','detergente'] },
+  { id:9,  nombre:'PAPEL HIGIENICO', marca:'FAMILIA',   presentacion:'X4',      precio:8000,  keywords:['papel','familia'] },
+  { id:10, nombre:'GASEOSA',         marca:'COCA COLA', presentacion:'1.5L',    precio:7000,  keywords:['gaseosa','coca cola'] },
+  { id:11, nombre:'AGUA',            marca:'CRISTAL',   presentacion:'600ML',   precio:2500,  keywords:['agua','cristal'] },
+  { id:12, nombre:'HUEVOS',          marca:'AA',        presentacion:'X12',     precio:14000, keywords:['huevo','huevos'] },
+  { id:13, nombre:'PASTA',           marca:'DORIA',     presentacion:'500GR',   precio:4500,  keywords:['pasta','doria','espagueti'] },
+  { id:14, nombre:'AZUCAR',          marca:'MANUELITA', presentacion:'1KG',     precio:5000,  keywords:['azucar','azúcar'] },
+  { id:15, nombre:'SAL',             marca:'REFISAL',   presentacion:'500GR',   precio:2500,  keywords:['sal','refisal'] },
+];
+
+const buscarProducto = (texto) => {
+  const t = texto.toLowerCase().trim();
+  let mejorMatch = null, mejorPeso = 0;
+  for (const p of CATALOGO) {
+    for (const kw of p.keywords) {
+      if (t.includes(kw) && kw.length > mejorPeso) { mejorMatch = p; mejorPeso = kw.length; }
+    }
+  }
+  return mejorMatch;
+};
+
+const parsearPedido = (texto) => {
+  const resultado = [];
+  for (const linea of texto.split(/[,\n]/)) {
+    const limpia = linea.trim();
+    if (!limpia) continue;
+    const m = limpia.match(/^(\d+)\s+(.+)/);
+    const cantidad = m ? parseInt(m[1]) : 1;
+    const desc     = m ? m[2] : limpia;
+    const producto = buscarProducto(desc);
+    if (producto && cantidad > 0) resultado.push({ producto, cantidad });
+  }
+  return resultado;
+};
+
+const calcularTotal   = (carrito) => carrito.reduce((acc, i) => acc + i.producto.precio * i.cantidad, 0);
+const formatearCarrito = (carrito) => {
+  const lineas = carrito.map(i => `🛒 *${i.producto.nombre}* ${i.producto.marca} x${i.cantidad}   $${(i.producto.precio * i.cantidad).toLocaleString()}`);
+  return lineas.join('\n') + `\n💰 *TOTAL: $${calcularTotal(carrito).toLocaleString()} COP*`;
+};
+
+module.exports = { CATALOGO, buscarProducto, parsearPedido, calcularTotal, formatearCarrito };
